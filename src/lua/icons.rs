@@ -656,3 +656,34 @@ mod tests {
         assert!(resolver.resolve(query()).is_some());
     }
 }
+
+#[cfg(test)]
+mod live_probe2 {
+    use super::*;
+
+    #[test]
+    fn probe_thumbnail() {
+        let (roots, pixmaps) = search_paths();
+        let mut resolver = Resolver {
+            roots,
+            pixmaps,
+            ..Resolver::default()
+        };
+        let q = Query {
+            name: "lm-studio".into(),
+            theme: "hicolor".into(),
+            size: 24,
+            scale: 1,
+            path: None,
+        };
+        let p = resolver.resolve(q);
+        println!("resolved: {:?}", p);
+        if let Some(p) = p {
+            let cache = thumbnail_root();
+            println!("cache root: {:?}", cache);
+            if let Some(c) = cache {
+                println!("thumbnail: {:?}", thumbnail_path(&p, 24, &c));
+            }
+        }
+    }
+}
