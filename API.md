@@ -354,6 +354,19 @@ riced ipc eval 'log("probe", 41 + 1)'
 riced ipc -c work eval 'theme.background = "#101010"'
 ```
 
+When no `riced.ipc` handler claims the command, `riced ipc <plugin> <method>
+[argument...]` calls a method advertised by a connected extension. Each argument
+is parsed as JSON when possible and passed as a string otherwise, so table
+options work:
+
+```sh
+riced ipc dbus notify '{"summary": "Screenshot saved", "body": "shot.png"}'
+```
+
+A registered handler always wins over an extension with the same name. The CLI
+returns once the request is queued, so method failures appear in `riced logs`,
+not on the CLI.
+
 The CLI only queues the request, so success means it was queued, not that a
 daemon handled it. Each profile has its own queue; starting a new daemon discards
 requests left by the previous instance. Without `-c` or `-p`, the CLI targets

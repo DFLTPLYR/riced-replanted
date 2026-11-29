@@ -60,7 +60,8 @@ enum Command {
     Ipc {
         #[command(flatten)]
         config: ConfigArgs,
-        /// Command name followed by arguments passed unchanged to its Lua handler
+        /// Command name followed by arguments passed unchanged to its Lua handler;
+        /// unhandled commands call `<extension> <method> [json-argument...]`
         #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_name = "COMMAND")]
         command: Vec<String>,
     },

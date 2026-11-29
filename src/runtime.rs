@@ -16,7 +16,7 @@ use iced_exwlshell::{
     settings::StartMode,
     shell::{ShellInfo, ShellType},
 };
-use mlua::{Function, Lua, LuaSerdeExt, Table, UserData, Value};
+use mlua::{Function, Lua, LuaSerdeExt, Table, UserData, Value, Variadic};
 use riced_extension_sdk::log;
 
 use crate::{
@@ -1307,8 +1307,7 @@ impl App {
             if command == "eval" {
                 return self.eval_ipc(args);
             }
-            log::warn!(target: "ipc.command", "no IPC handler for {command:?}");
-            return Ok(Task::none());
+            return self.extension_ipc(command, args);
         };
         let args = self.lua.to_value(args)?;
         match handler.call::<Value>((self.state.clone(), args)) {
@@ -1324,6 +1323,33 @@ impl App {
                 Ok(Task::none())
             }
         }
+    }
+
+    /// Forwards `riced ipc <plugin> <method> [argument...]` when no Lua handler
+    /// claims the command. Arguments are JSON when they parse, otherwise strings.
+    fn extension_ipc(&mut self, plugin: &str, args: &[String]) -> mlua::Result<Task<Message>> {
+        let plugins: Table = self.lua.globals().get("__riced_plugins")?;
+        let Some(proxy) = plugins.get::<Option<Table>>(plugin)? else {
+            log::warn!(target: "ipc.command", "no IPC handler for {plugin:?}");
+            return Ok(Task::none());
+        };
+        let Some((method, args)) = args.split_first() else {
+            log::warn!(target: "ipc.command", "no IPC handler for {plugin:?}");
+            return Ok(Task::none());
+        };
+        let Some(handler) = proxy.raw_get::<Option<Function>>(method.as_str())? else {
+            log::warn!(target: "ipc.command", "extension {plugin:?} has no method {method:?}");
+            return Ok(Task::none());
+        };
+        let values = args
+            .iter()
+            .map(|arg| match serde_json::from_str::<serde_json::Value>(arg) {
+                Ok(json) => self.lua.to_value(&json),
+                Err(_) => Ok(Value::String(self.lua.create_string(arg)?)),
+            })
+            .collect::<mlua::Result<Vec<_>>>()?;
+        handler.call::<()>(Variadic::from_iter(values))?;
+        Ok(Task::none())
     }
 
     /// Runs CLI-supplied Lua in the live state. Safe because the IPC queue is
@@ -2945,6 +2971,26 @@ mod tests {
 
         let _ = app.run_ipc("unknown", &[]).unwrap();
         assert_eq!(app.state.get::<u32>("hits").unwrap(), 1);
+    }
+
+    #[test]
+    fn ipc_forwards_unhandled_commands_to_extension_methods() {
+        let (plugins, reply) = plugins::audit_ready();
+        let source = r#"
+            local app = {}
+            function app:update() end
+            function app:view() return iced.text('ipc') end
+            return riced.daemon(app, 'test', app.update, app.view):run()
+        "#;
+        let mut app = load_with_plugins(source, Path::new("shell.lua"), plugins).unwrap();
+
+        let _ = app
+            .run_ipc("demo", &["query".into(), r#"{"value":1}"#.into()])
+            .unwrap();
+        reply();
+        // A plugin name without a method, and an unknown plugin, only log.
+        let _ = app.run_ipc("demo", &[]).unwrap();
+        let _ = app.run_ipc("missing", &["query".into()]).unwrap();
     }
 
     #[test]
