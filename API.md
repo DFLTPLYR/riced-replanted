@@ -1990,7 +1990,9 @@ end
 Component ids must be unique within one window and free of cycles. Props are
 rebuilt on every render. Module locals are recreated when the module reloads;
 keep persistent state in `app` and pass it as props. Events from a component
-whose module has reloaded since the render are dropped.
+whose module has reloaded since the render are dropped. `view` can read
+`self.hovered`, `self.pressed`, and `self.active` for pointer state over the
+component's root element.
 
 A component module may define:
 
@@ -2387,6 +2389,14 @@ source data. `self.animate.enter()` restores the item to its source position.
 The optional exit callback can update parent/shared state when data removal is wanted.
 An interrupted animation retargets from its displayed values and cancels the old
 completion callback. Reload and window closure also cancel pending callbacks.
+
+`self.hovered`, `self.pressed`, and `self.active` are instance-local pointer
+state: `hovered` is true while the pointer is over the instance's rendered
+bounds, `pressed` is true between a left press inside it and the release, and
+`active` is true when neither is. They need no `style.hovered` declaration when
+the content itself should change, and `self[property]` works for dynamic names.
+They cover the whole instance, not individual children. Keep the hovered and
+normal layouts the same size to avoid enter/leave flicker.
 
 Automatic exit on removal retains custom/component roots and native widgets with
 an explicit `id` until completion. Repeated custom widgets require distinct

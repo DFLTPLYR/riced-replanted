@@ -58,6 +58,9 @@ pub(super) struct ScaleItem<'a> {
     control: Option<Control>,
     ctx: Ctx,
     owner: Value,
+    /// Lua table that receives `hovered`/`pressed`/`active`; the owner for
+    /// ordinary widgets, the per-item state for list items.
+    pointer: Value,
     retained: bool,
     property: Option<(Table, Transition)>,
 }
@@ -76,15 +79,36 @@ impl<'a> ScaleItem<'a> {
             effects,
             control,
             ctx,
+            pointer: owner.clone(),
             owner,
             retained,
             property: None,
         }
     }
 
+    pub(super) fn pointer(mut self, pointer: Value) -> Self {
+        self.pointer = pointer;
+        self
+    }
+
     pub(super) fn property(mut self, node: Table, transition: Option<Transition>) -> Self {
         self.property = transition.map(|transition| (node, transition));
         self
+    }
+
+    /// Publishes the wrapper's pointer state to the Lua instance, so `view`
+    /// can read `self[property]` for hovered, pressed, or active.
+    fn publish_state(&self, hovered: bool, pressed: bool) {
+        let Value::Table(instance) = &self.pointer else {
+            return;
+        };
+        let result = instance
+            .set("hovered", hovered)
+            .and_then(|()| instance.set("pressed", pressed))
+            .and_then(|()| instance.set("active", !hovered && !pressed));
+        if let Err(error) = result {
+            log::error!(target: "runtime.error", "{error}");
+        }
     }
 
     fn callback(
@@ -128,6 +152,8 @@ impl Widget<Message, Theme, iced::Renderer> for ScaleItem<'_> {
     fn state(&self) -> tree::State {
         let control = self.control.clone().unwrap_or_default();
         control.sync(&self.effects);
+        // A fresh tree state starts idle; keep the Lua instance in step.
+        self.publish_state(false, false);
         let change_control = Control::default();
         change_control.state().completed = true;
         let shift_control = Control::default();
@@ -288,10 +314,10 @@ impl Widget<Message, Theme, iced::Renderer> for ScaleItem<'_> {
             let local_cursor = state.cursor(cursor, layout.bounds());
             let inside = local_cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
             if matches!(event, Event::Mouse(_)) {
-                let mut hover_changed = false;
+                let mut interaction_changed = false;
                 if inside != state.hovered {
                     state.hovered = inside;
-                    hover_changed = true;
+                    interaction_changed = true;
                     let name = if inside {
                         "pointer_enter"
                     } else {
@@ -304,23 +330,28 @@ impl Widget<Message, Theme, iced::Renderer> for ScaleItem<'_> {
                 let trigger = match event {
                     Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if inside => {
                         state.pressed = true;
+                        interaction_changed = true;
                         Some("press")
                     }
                     Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                         if state.pressed =>
                     {
                         state.pressed = false;
+                        interaction_changed = true;
                         Some("release")
                     }
                     _ => None,
                 };
+                if interaction_changed {
+                    self.publish_state(state.hovered, state.pressed);
+                }
                 if let Some(name) = trigger.filter(|name| self.effects.contains_key(*name)) {
                     state.control.request(name);
                 }
                 state.control.sync(&self.effects);
                 // Only the mouse-event branch that changed something redraws;
                 // plain pointer movement over the widget should not.
-                if hover_changed || trigger.is_some() {
+                if interaction_changed {
                     shell.request_redraw();
                 }
             }

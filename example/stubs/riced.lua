@@ -87,6 +87,9 @@ config = {}
 ---@class iced.Instance
 ---@field props table
 ---@field animate table<string, fun()>
+---@field hovered boolean true while the pointer is over the instance's rendered bounds
+---@field pressed boolean true between a left press inside it and the release
+---@field active boolean true when neither hovered nor pressed
 
 ---@class iced.Font
 ---@field family? string

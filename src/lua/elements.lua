@@ -287,6 +287,7 @@ function animations.instance(key, definition, props)
 		local instance = setmetatable({}, { __index = definition })
 		record = { definition = definition, self = instance, control = control, key = key }
 		instance.__animation_key = key
+		instance.hovered, instance.pressed, instance.active = false, false, true
 		instance.animate = setmetatable({}, { __index = function(_, event)
 			assert(type(event) == "string", "animation event must be a string")
 			return function()

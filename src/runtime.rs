@@ -3405,6 +3405,109 @@ mod tests {
     }
 
     #[test]
+    fn custom_widget_view_sees_pointer_state() {
+        let app = load(
+            r#"
+            iced.define("probe", function()
+                local widget = {}
+                function widget:view()
+                    HOVERED, PRESSED, ACTIVE = self.hovered, self.pressed, self.active
+                    return iced.container(iced.text("x"), { width = 40, height = 40 })
+                end
+                return widget
+            end)
+            return riced.daemon({}, 'test', function() end, function()
+                return iced.probe({ id = "probe" })
+            end):run()
+        "#,
+            Path::new("shell.lua"),
+        )
+        .unwrap();
+        let window = window::Id::unique();
+        app.windows.borrow_mut().push(window);
+
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::{Layout, Shell};
+        let size = Size::new(40.0, 40.0);
+        let renderer = iced::futures::executor::block_on(iced::Renderer::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let mut tree = iced::advanced::widget::Tree::empty();
+        let step = |tree: &mut iced::advanced::widget::Tree,
+                    event: iced::Event,
+                    cursor: iced::mouse::Cursor| {
+            let mut element = app.view(window).unwrap();
+            tree.diff(&element);
+            let layout = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &iced::advanced::layout::Limits::new(Size::ZERO, size),
+            );
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&layout),
+                cursor,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &iced::Rectangle::with_size(size),
+            );
+            app.view(window).unwrap();
+        };
+        let state = || {
+            let globals = app.lua.globals();
+            (
+                globals.get::<bool>("HOVERED").unwrap(),
+                globals.get::<bool>("PRESSED").unwrap(),
+                globals.get::<bool>("ACTIVE").unwrap(),
+            )
+        };
+        let inside = iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0));
+
+        app.view(window).unwrap();
+        assert_eq!(state(), (false, false, true));
+
+        step(
+            &mut tree,
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: iced::Point::new(20.0, 20.0),
+            }),
+            inside,
+        );
+        assert_eq!(state(), (true, false, false));
+
+        step(
+            &mut tree,
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            inside,
+        );
+        assert_eq!(state(), (true, true, false));
+
+        step(
+            &mut tree,
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+            inside,
+        );
+        assert_eq!(state(), (true, false, false));
+
+        step(
+            &mut tree,
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: iced::Point::new(80.0, 80.0),
+            }),
+            iced::mouse::Cursor::Available(iced::Point::new(80.0, 80.0)),
+        );
+        assert_eq!(state(), (false, false, true));
+    }
+
+    #[test]
     fn widgets_load_from_any_path_without_a_require() {
         let profile = Profile::new(&[
             ("shell.lua", ""),
