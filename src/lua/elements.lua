@@ -357,14 +357,14 @@ function animations.owner(key)
 	return previous
 end
 
-function animations.render_item(render, item, index, owner, rebuild, window)
+function animations.render_item(render, item, index, owner, rebuild, window, state)
 	local previous = parent
 	local previous_rebuild = rebuilding
 	local previous_records = records
 	if window and windows[window] then records = windows[window] end
 	rebuilding = rebuild or false
 	parent = owner and owner.__animation_key or parent
-	local ok, node = pcall(render, item, index)
+	local ok, node = pcall(render, item, index, state)
 	parent = previous
 	rebuilding = previous_rebuild
 	records = previous_records

@@ -3508,6 +3508,74 @@ mod tests {
     }
 
     #[test]
+    fn list_view_render_gets_per_item_pointer_state() {
+        let app = load(
+            r#"
+            STATES = {}
+            local app = {}
+            function app:update() end
+            function app:view()
+                return iced.list_view({ { id = "a" }, { id = "b" } }, {
+                    id = "items",
+                    key = "id",
+                    width = 40,
+                    height = 80,
+                    render = function(item, index, state)
+                        STATES[index + 1] = state
+                        return iced.container(iced.space(), { width = 40, height = 40 })
+                    end,
+                })
+            end
+            return riced.daemon(app, 'test', app.update, app.view):run()
+        "#,
+            Path::new("shell.lua"),
+        )
+        .unwrap();
+        let window = window::Id::unique();
+        app.windows.borrow_mut().push(window);
+
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::{Layout, Shell};
+        let size = Size::new(40.0, 80.0);
+        let renderer = iced::futures::executor::block_on(iced::Renderer::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let mut tree = iced::advanced::widget::Tree::empty();
+        let mut element = app.view(window).unwrap();
+        tree.diff(&element);
+        let layout = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &iced::advanced::layout::Limits::new(Size::ZERO, size),
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: iced::Point::new(20.0, 60.0),
+            }),
+            Layout::new(&layout),
+            iced::mouse::Cursor::Available(iced::Point::new(20.0, 60.0)),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &iced::Rectangle::with_size(size),
+        );
+        app.view(window).unwrap();
+
+        let states: Table = app.lua.globals().get("STATES").unwrap();
+        let first: Table = states.get(1).unwrap();
+        let second: Table = states.get(2).unwrap();
+        assert!(!first.get::<bool>("hovered").unwrap());
+        assert!(second.get::<bool>("hovered").unwrap());
+        assert!(!second.get::<bool>("pressed").unwrap());
+        assert!(!second.get::<bool>("active").unwrap());
+    }
+
+    #[test]
     fn widgets_load_from_any_path_without_a_require() {
         let profile = Profile::new(&[
             ("shell.lua", ""),

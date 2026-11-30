@@ -6,6 +6,7 @@ use mlua::{Function, Table, Value};
 use crate::runtime::{Message, WidgetEvent};
 use riced_extension_sdk::log;
 
+use super::animation::{Control, Effects};
 use super::enums::{horizontal, vertical, wrapping};
 use super::input::paint_text_input;
 use super::scale::ScaleItem;
@@ -326,16 +327,23 @@ pub(super) fn list_view(
     let mut keyed: Vec<(u64, Element<'static, Message>)> =
         Vec::with_capacity(items.len() + previous.leaving.len());
     for (index, item) in items.into_iter().enumerate() {
+        let state = if render.is_some() {
+            list_item_state(ctx, &id, previous.tokens[index])?
+        } else {
+            None
+        };
         let Some(child) = list_item(
             item,
             index,
             render.as_ref(),
             ctx,
             exiting.then(|| (id.as_str(), previous.tokens[index])),
+            state.as_ref(),
         )?
         else {
             continue;
         };
+        let owner = state.map_or(Value::Nil, Value::Table);
         if animate {
             let child = ScaleItem::new(
                 child,
@@ -345,8 +353,25 @@ pub(super) fn list_view(
                 ctx.owner.clone(),
                 false,
             )
+            .pointer(owner)
             .into();
             keyed.push((previous.tokens[index], child));
+        } else if matches!(&owner, Value::Table(_)) {
+            // A render callback gets per-item hover state; a lightweight
+            // wrapper tracks it without item enter/exit animations.
+            let control = Control::default();
+            control.state().completed = true;
+            let child = ScaleItem::new(
+                child,
+                Effects::new(),
+                Some(control),
+                ctx.clone(),
+                ctx.owner.clone(),
+                false,
+            )
+            .pointer(owner)
+            .into();
+            children.push(child);
         } else {
             children.push(child);
         }
@@ -365,9 +390,9 @@ pub(super) fn list_view(
                         ctx.window().map(|id| format!("{id:?}")),
                     ))?;
             }
-            list_item(Value::Table(node), leaving.index, None, ctx, None)?
+            list_item(Value::Table(node), leaving.index, None, ctx, None, None)?
         } else {
-            list_item(leaving.item, leaving.index, None, ctx, None)?
+            list_item(leaving.item, leaving.index, None, ctx, None, None)?
         };
         let Some(child) = child else {
             // Hidden, but a queued exit callback may still need its control alive.
@@ -381,6 +406,7 @@ pub(super) fn list_view(
             ctx.owner.clone(),
             true,
         )
+        .pointer(Value::Nil)
         .into();
         keyed.push((leaving.token, child));
     }
@@ -437,12 +463,20 @@ fn list_key(item: &Value, key: Option<&str>) -> mlua::Result<Value> {
     }
 }
 
+fn list_item_state(ctx: &Ctx, id: &str, token: u64) -> mlua::Result<Option<Table>> {
+    let Some(lua) = &ctx.lua else {
+        return Ok(None);
+    };
+    state::list_item_state(lua, ctx.generation, ctx.window(), id, token).map(Some)
+}
+
 fn list_item(
     item: Value,
     index: usize,
     render: Option<&Function>,
     ctx: &Ctx,
     snapshot: Option<(&str, u64)>,
+    state: Option<&Table>,
 ) -> mlua::Result<Option<Element<'static, Message>>> {
     let item = if let Some(render) = render {
         let node: Table = if let Some(lua) = &ctx.lua {
@@ -457,6 +491,7 @@ fn list_item(
                     ctx.owner.clone(),
                     ctx.rebuilding,
                     ctx.window().map(|id| format!("{id:?}")),
+                    state.cloned(),
                 ))?
         } else {
             render.call((item, index))?

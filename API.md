@@ -1741,8 +1741,9 @@ A column accepts:
 
 #### `iced.list_view(content, props)`
 
-`content`: array of items. `render(item, index)` turns an item into an element.
-Without `render`, items must already be elements, strings, numbers, or `nil`.
+`content`: array of items. `render(item, index, state)` turns an item into an
+element. Without `render`, items must already be elements, strings, numbers, or
+`nil`.
 
 Props:
 
@@ -1752,8 +1753,14 @@ Props:
 | `key`        | string      | Table field used as item identity; requires `render`         |
 | `direction`  | string      | `"vertical"` default or `"horizontal"`                       |
 | `spacing`    | number      | Gap between items                                            |
-| `render`     | function    | `(item, index) -> element`; index is zero-based              |
+| `render`     | function    | `(item, index, state) -> element`; index is zero-based       |
 | `transition` | event table | Independent item `enter`, `exit`, and `displaced` animations |
+
+`state` carries the item's pointer state: `state.hovered`, `state.pressed`, and
+`state.active`, updated like the instance fields on custom widgets. Name the
+parameter `self` to shadow the owning instance when the callback needs per-item
+hover. State follows the item identity (`key` or value) while the item is in
+the list.
 
 Diffing matches items by `key` when set, otherwise by value. Inserting,
 removing, or reordering distinct items is detected and their positions animate;

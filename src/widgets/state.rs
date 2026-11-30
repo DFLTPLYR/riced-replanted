@@ -323,6 +323,8 @@ struct ListEntry {
     items: Vec<(Value, Value, u64, Control)>,
     leaving: Vec<ListLeaving>,
     nodes: HashMap<u64, mlua::Table>,
+    /// Per-item state exposed to `render(item, index, state)`.
+    states: HashMap<u64, mlua::Table>,
     owner: Option<Control>,
     entry: u64,
 }
@@ -609,14 +611,26 @@ pub(super) fn list(
 
         entry.items = next_items;
         if animate {
-            entry.leaving.retain(|leaving| !leaving.control.removable());
+            let mut dropped = Vec::new();
+            entry.leaving.retain(|leaving| {
+                let alive = !leaving.control.removable();
+                if !alive {
+                    dropped.push(leaving.token);
+                }
+                alive
+            });
+            for token in dropped {
+                entry.states.remove(&token);
+            }
             entry.leaving.extend(leaving);
         } else {
             for leaving in &entry.leaving {
                 leaving.control.cancel();
+                entry.states.remove(&leaving.token);
             }
             for leaving in &leaving {
                 leaving.control.cancel();
+                entry.states.remove(&leaving.token);
             }
             entry.leaving.clear();
         }
@@ -640,6 +654,31 @@ pub(super) fn list_node(
             entry.nodes.insert(token, node);
         }
     });
+}
+
+/// Per-item state for `list_view` render callbacks, stable while the item's
+/// token lives. The item's wrapper writes `hovered`, `pressed`, and `active`.
+pub(super) fn list_item_state(
+    lua: &mlua::Lua,
+    generation: u64,
+    window: Option<iced::window::Id>,
+    id: &str,
+    token: u64,
+) -> mlua::Result<mlua::Table> {
+    LISTS.with_borrow_mut(|lists| {
+        let entry = lists
+            .get_mut(&(generation, window, id.to_owned()))
+            .ok_or_else(|| mlua::Error::runtime("list_view state is missing"))?;
+        if let Some(state) = entry.states.get(&token) {
+            return Ok(state.clone());
+        }
+        let state = lua.create_table()?;
+        state.set("hovered", false)?;
+        state.set("pressed", false)?;
+        state.set("active", true)?;
+        entry.states.insert(token, state.clone());
+        Ok(state)
+    })
 }
 
 /// Stable pane layout; rebuilt when the pane count changes.
