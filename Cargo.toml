@@ -53,3 +53,10 @@ riced-extension-sdk = { path = "crates/riced-extension-sdk", default-features = 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+
+# Smaller release binary: strip symbols (backtrace names are lost) and thin LTO.
+# codegen-units = 1 tightens code at the cost of longer builds.
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

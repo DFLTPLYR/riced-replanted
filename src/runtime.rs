@@ -564,6 +564,11 @@ pub fn load_with_plugins(
     plugins: Rc<RefCell<plugins::Plugins>>,
 ) -> mlua::Result<App> {
     let lua = Lua::new();
+    // Collect a little earlier than Lua's default 200% pause; the UI builds
+    // many short-lived tables per render and the heap need not grow so far.
+    lua.gc_set_mode(mlua::state::GcMode::Incremental(
+        mlua::state::GcIncParams::default().pause(150),
+    ));
     crate::lua::load(&lua)?;
     crate::file::install(&lua, path.parent().unwrap_or(Path::new(".")))?;
     lua.load(
@@ -2536,6 +2541,9 @@ impl App {
         for id in deferred {
             self.forget_window(id)?;
         }
+        // The require tables from this refresh are now garbage; collect them
+        // instead of waiting for the heap to double.
+        let _ = self.lua.gc_collect();
         if !affected.is_empty() {
             log::info!(target: "reload.modules", "reloaded modules {}", changed.join(", "));
         }
