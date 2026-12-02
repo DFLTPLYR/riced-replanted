@@ -430,7 +430,22 @@ fn parse_variant(name: &str) -> Result<Variant, String> {
 
 fn seed_from_image(path: &str) -> Result<Argb, String> {
     let path = expand_home(path);
-    let image = image::open(&path)
+    if !path.is_absolute() {
+        return Err(format!(
+            "image path must be absolute or start with ~/: {}",
+            path.display()
+        ));
+    }
+    let mut reader = image::ImageReader::open(&path)
+        .map_err(|error| format!("cannot read image {}: {error}", path.display()))?;
+    // Bound the decode before it allocates: a huge image must fail, not OOM.
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader
+        .decode()
         .map_err(|error| format!("cannot read image {}: {error}", path.display()))?;
     let sample = image
         .resize(128, 128, image::imageops::FilterType::Triangle)
@@ -1241,6 +1256,12 @@ pre_hook = "false"
         image.save(&path).unwrap();
         let seed = seed_from_image(path.to_str().unwrap()).unwrap();
         assert!(hex(seed).starts_with('#'));
+    }
+
+    #[test]
+    fn relative_image_paths_are_rejected() {
+        let error = seed_from_image("wallpaper.png").unwrap_err();
+        assert!(error.contains("absolute"), "{error}");
     }
 
     #[cfg(unix)]

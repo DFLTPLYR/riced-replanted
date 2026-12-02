@@ -70,5 +70,5 @@ Requires a wlroots-family compositor (`zwlr-screencopy-v1`: sway, Hyprland,
 niri, river, wlroots-based). GNOME and KDE are not supported. Region capture
 also needs screencopy manager v2 and `xdg-output` for output positions. Frames
 are converted from ARGB/XRGB8888 to RGBA8 with `y_invert` handled. A capture
-that hangs past the 30-second callback timeout keeps running in the background
-and still updates the store when it finishes.
+that gets no frame within 30 seconds fails and releases the capture slot, so a
+stuck compositor cannot block later captures.

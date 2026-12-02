@@ -52,8 +52,10 @@ an icon render a fallback.
 `launch` uses the desktop `Exec` line without a shell and drops field codes that
 would need a document argument (`%f`, `%F`, `%u`, `%U`). `%c` and `%k` are
 expanded; `%%` becomes a literal percent. `Terminal=true` entries are wrapped in
-`$TERMINAL -e` (falling back to `x-terminal-emulator`). Unknown ids and spawn
-failures call the callback with `(nil, error)`.
+`$TERMINAL -e` (falling back to `x-terminal-emulator`), except `foot`, which
+takes the command positionally. An absolute desktop `Path=` becomes the launch
+working directory. Unknown ids and spawn failures call the callback with
+`(nil, error)`.
 
 Launched applications run in a new session. Killing or restarting `riced`, its
 extensions, or the launching terminal does not stop them.

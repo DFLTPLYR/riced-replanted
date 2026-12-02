@@ -31,6 +31,8 @@ struct Application {
     wm_class: String,
     terminal: bool,
     path: PathBuf,
+    /// Desktop entry `Path=`: the directory the app starts in.
+    working_dir: Option<PathBuf>,
 }
 
 fn main() -> io::Result<()> {
@@ -72,6 +74,9 @@ fn launch_app(applications: &Arc<Mutex<Vec<Application>>>, args: &Value) -> Resu
         .ok_or_else(|| format!("unknown application: {id}"))?;
     let mut argv = command(&app)?;
     let mut command = Command::new(argv.remove(0));
+    if let Some(directory) = &app.working_dir {
+        command.current_dir(directory);
+    }
     command
         .args(argv)
         .stdin(Stdio::null())
@@ -113,18 +118,24 @@ fn command(app: &Application) -> Result<Vec<String>, String> {
             .ok()
             .filter(|terminal| !terminal.trim().is_empty())
             .unwrap_or_else(|| "x-terminal-emulator".to_owned());
-        let mut parts = split_words(&terminal, true);
-        if parts.is_empty() {
-            return Err(format!(
-                "{} needs a terminal but TERMINAL is empty",
-                app.name
-            ));
-        }
-        parts.push("-e".to_owned());
-        parts.extend(argv);
-        argv = parts;
+        argv = wrap_terminal(&terminal, argv).map_err(|error| format!("{}: {error}", app.name))?;
     }
     Ok(argv)
+}
+
+/// Wraps a command in the configured terminal. foot takes the command as
+/// positional arguments; most other terminals need `-e` first.
+fn wrap_terminal(terminal: &str, argv: Vec<String>) -> Result<Vec<String>, String> {
+    let mut parts = split_words(terminal, true);
+    if parts.is_empty() {
+        return Err("needs a terminal but TERMINAL is empty".to_owned());
+    }
+    let program = parts[0].rsplit('/').next().unwrap_or(&parts[0]);
+    if program != "foot" {
+        parts.push("-e".to_owned());
+    }
+    parts.extend(argv);
+    Ok(parts)
 }
 
 /// Splits a desktop `Exec` value without a shell and expands field codes.
@@ -350,6 +361,12 @@ fn parse(path: &Path, id: String) -> Parsed {
         ),
         terminal: flag(&section, "Terminal"),
         path: path.to_owned(),
+        working_dir: section
+            .attr("Path")
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute()),
     })
 }
 
@@ -398,7 +415,28 @@ mod tests {
             wm_class: String::new(),
             terminal: false,
             path: PathBuf::from("/usr/share/applications/app.desktop"),
+            working_dir: None,
         }
+    }
+
+    #[test]
+    fn wraps_terminal_commands_per_terminal_convention() {
+        assert_eq!(
+            wrap_terminal("foot", vec!["htop".into()]).unwrap(),
+            ["foot", "htop"]
+        );
+        assert_eq!(
+            wrap_terminal("/usr/bin/foot -a", vec!["htop".into()]).unwrap(),
+            ["/usr/bin/foot", "-a", "htop"]
+        );
+        assert_eq!(
+            wrap_terminal("alacritty", vec!["htop".into()]).unwrap(),
+            ["alacritty", "-e", "htop"]
+        );
+        assert_eq!(
+            wrap_terminal("kitty --session 'my session'", vec!["htop".into()]).unwrap(),
+            ["kitty", "--session", "my session", "-e", "htop"]
+        );
     }
 
     #[test]
@@ -481,7 +519,7 @@ mod tests {
             ),
             (
                 "system/applications/tool.desktop",
-                "[Desktop Entry]\nType=Application\nName=Tool\nExec=tool %U\n",
+                "[Desktop Entry]\nType=Application\nName=Tool\nExec=tool %U\nPath=/opt/tool\n",
             ),
             // A broken user override must not hide the system entry.
             (
@@ -499,6 +537,10 @@ mod tests {
             .map(|application| application.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, ["Tool", "User"]);
+        assert_eq!(
+            applications[0].working_dir.as_deref(),
+            Some(Path::new("/opt/tool"))
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -3840,6 +3840,7 @@ name = "riced-extension-screenshot"
 version = "0.1.0"
 dependencies = [
  "image",
+ "libc",
  "riced-extension-sdk",
  "serde_json",
  "wayland-client",

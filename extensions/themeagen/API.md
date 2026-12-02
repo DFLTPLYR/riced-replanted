@@ -112,8 +112,9 @@ palette.
 
 `variant` defaults to `tonalspot`; accepted values are `content`, `tonalspot`,
 `monochrome`, `neutral`, `vibrant`, `expressive`, `fidelity`, `rainbow`, and
-`fruit_salad`. `mode` defaults to the active mode. Image paths may be absolute
-or start with `~/`.
+`fruit_salad`. `mode` defaults to the active mode. Image paths must be absolute
+or start with `~/`; relative paths are rejected. Images are limited to 8192×8192
+pixels and 256 MiB of decode allocations.
 
 ```lua
 theme.generate({ seed = "#39bae6", mode = "dark" }, function(result, error)

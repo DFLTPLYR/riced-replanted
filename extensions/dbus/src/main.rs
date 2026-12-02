@@ -1458,7 +1458,12 @@ impl NotificationsServer {
         let actions: Vec<(String, String)> = actions
             .chunks_exact(2)
             .take(MAX_ACTIONS)
-            .map(|pair| (pair[0].clone(), clamp(pair[1].clone(), MAX_NAME)))
+            .map(|pair| {
+                (
+                    clamp(pair[0].clone(), MAX_NAME),
+                    clamp(pair[1].clone(), MAX_NAME),
+                )
+            })
             .collect();
         if model.notifications.len() >= MAX_NOTIFICATIONS
             && !model.notifications.contains_key(&id)

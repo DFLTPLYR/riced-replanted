@@ -119,11 +119,44 @@ fn tick(
     // New or pruned locations publish before any fetch so the most recent
     // location never shows another city's weather while it loads.
     let settled = !dirty;
-    for &(lat, lon) in locations {
-        let key = key(lat, lon);
-        let (entry, deadline) = readings.get_mut(&key).unwrap();
-        if settled && Instant::now() >= *deadline {
-            let succeeded = apply(entry, current(agent, endpoint, (lat, lon)));
+    let due = locations
+        .iter()
+        .copied()
+        .filter(|&(lat, lon)| {
+            settled
+                && readings
+                    .get(&key(lat, lon))
+                    .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+        })
+        .collect::<Vec<_>>();
+    if !due.is_empty() {
+        // Fetch every due city together: sequential 15 s timeouts on the
+        // publishing thread would freeze the store for minutes.
+        let fetched = thread::scope(|scope| {
+            let handles = due
+                .iter()
+                .map(|&(lat, lon)| {
+                    let agent = agent.clone();
+                    scope.spawn(move || (key(lat, lon), current(&agent, endpoint, (lat, lon))))
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        (
+                            String::new(),
+                            Err("weather fetch thread panicked".to_owned()),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        for (key, result) in fetched {
+            let Some((entry, deadline)) = readings.get_mut(&key) else {
+                continue;
+            };
+            let succeeded = apply(entry, result);
             *deadline = Instant::now() + if succeeded { REFRESH } else { RETRY };
             dirty = true;
         }

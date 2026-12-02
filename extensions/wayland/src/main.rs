@@ -81,7 +81,8 @@ fn main() -> io::Result<()> {
                 .get(0)
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "missing idle timeout in seconds".to_owned())?;
-            idle.lock().unwrap().idle_timeout = validate_idle_seconds(seconds)?;
+            let mut requests = idle.lock().unwrap();
+            apply_idle_timeout(&mut requests, seconds)?;
             Ok(Value::Null)
         })
         .serve(move |context| run(context, requests))
@@ -104,6 +105,23 @@ where
     Ok(Value::Null)
 }
 
+/// Stores an idle timeout only when it can be armed now; report what is
+/// missing instead of returning a success that never takes effect.
+fn apply_idle_timeout(requests: &mut Requests, seconds: u64) -> Result<(), String> {
+    let seconds = validate_idle_seconds(seconds)?;
+    if requests.connection.is_none() {
+        return Err("wayland is not connected".to_owned());
+    }
+    if requests.seat.is_none() {
+        return Err("compositor has no wl_seat".to_owned());
+    }
+    if !requests.idle_capable {
+        return Err("compositor has no ext-idle-notify-v1".to_owned());
+    }
+    requests.idle_timeout = seconds;
+    Ok(())
+}
+
 /// Handles shared with the SDK method reader thread.
 #[derive(Default)]
 struct Requests {
@@ -113,6 +131,8 @@ struct Requests {
     toplevels: BTreeMap<String, ZwlrForeignToplevelHandleV1>,
     workspaces: BTreeMap<String, ExtWorkspaceHandleV1>,
     workspace_caps: BTreeMap<String, u32>,
+    // Whether the compositor advertises ext-idle-notify-v1 right now.
+    idle_capable: bool,
     // Idle timeout in seconds, configured from Lua; survives reconnects.
     idle_timeout: Option<u32>,
 }
@@ -502,6 +522,7 @@ impl Wayland {
             .iter()
             .map(|(id, workspace)| (id.clone(), workspace.capabilities))
             .collect();
+        requests.idle_capable = self.idle_notifier.is_some();
         // A new timeout (or a fresh connection) re-arms the idle notification.
         if requests.idle_timeout != self.idle_timeout {
             self.idle_timeout = requests.idle_timeout;
@@ -610,10 +631,12 @@ impl Wayland {
             .collect::<Vec<_>>();
 
         let focused_toplevel = if has_wlr {
-            self.wlr_toplevels
-                .iter()
-                .find(|(_, toplevel)| toplevel.state.activated)
-                .map(|(id, _)| id.clone())
+            only(
+                self.wlr_toplevels
+                    .iter()
+                    .filter(|(_, toplevel)| toplevel.state.activated),
+            )
+            .map(|(id, _)| id.clone())
         } else {
             None
         };
@@ -1138,6 +1161,22 @@ mod tests {
         assert_eq!(store["toplevels"], json!([]));
         assert_eq!(store["idle"], Value::Null);
         assert_eq!(store["capabilities"]["idle"], false);
+    }
+
+    #[test]
+    fn idle_timeout_reports_what_cannot_be_applied() {
+        let mut requests = Requests::default();
+        assert!(
+            apply_idle_timeout(&mut requests, 60)
+                .unwrap_err()
+                .contains("not connected")
+        );
+        assert!(
+            apply_idle_timeout(&mut requests, 86_401)
+                .unwrap_err()
+                .contains("idle timeout")
+        );
+        assert_eq!(requests.idle_timeout, None);
     }
 
     #[test]

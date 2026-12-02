@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use image::{ImageBuffer, Rgba};
@@ -39,8 +39,8 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
-/// How long a capture may take before the caller gets a timeout; the capture
-/// keeps running and still writes its file.
+/// How long a capture may take before it gives up; the caller and the worker
+/// share the same deadline, so a stuck compositor cannot wedge later captures.
 const WAIT: Duration = Duration::from_secs(30);
 
 fn main() -> io::Result<()> {
@@ -288,14 +288,10 @@ fn capture(shared: &Arc<Shared>, target: Target, path: PathBuf) -> Result<Value,
     }
     match rx.recv_timeout(WAIT) {
         Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            // The worker is stuck in the compositor; it keeps running, so the
-            // next capture is refused until it finishes.
-            Err(format!(
-                "capture timed out after {}s and continues in the background",
-                WAIT.as_secs()
-            ))
-        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "capture timed out after {}s; the worker stops at the same deadline",
+            WAIT.as_secs()
+        )),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err("capture thread crashed".into()),
     }
 }
@@ -384,17 +380,71 @@ fn shoot(shared: &Shared, target: &Target, path: &Path) -> Result<Value, String>
             connection
                 .flush()
                 .map_err(|error| format!("cannot send the copy request: {error}"))?;
-            loop {
-                queue
-                    .blocking_dispatch(&mut state)
-                    .map_err(|error| format!("wayland dispatch failed: {error}"))?;
-                if let Some(result) = state.result.take() {
-                    break result?;
-                }
+            let deadline = Instant::now() + WAIT;
+            dispatch_until(&mut queue, &mut state, deadline)?;
+            match state.result.take() {
+                Some(result) => result?,
+                None => return Err("compositor sent no frame before the timeout".into()),
             }
         }
     };
     entry(&pixels, &name, path)
+}
+
+/// Waits for the frame with a deadline, so a compositor that never answers
+/// cannot wedge the capture worker (and with it every later capture).
+fn dispatch_until(
+    queue: &mut wayland_client::EventQueue<Shot>,
+    state: &mut Shot,
+    deadline: Instant,
+) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "capture timed out after {}s waiting for the compositor",
+                WAIT.as_secs()
+            ));
+        }
+        if let Some(guard) = queue.prepare_read() {
+            let timeout = (deadline - now).as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut fd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `fd` is a single valid pollfd for the call.
+            let ready = unsafe { libc::poll(&mut fd, 1, timeout) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("cannot wait for the compositor: {error}"));
+            }
+            if ready == 0 {
+                return Err(format!(
+                    "capture timed out after {}s waiting for the compositor",
+                    WAIT.as_secs()
+                ));
+            }
+            match guard.read() {
+                Ok(_) => {}
+                // Spurious readiness: another reader took the events first.
+                Err(wayland_client::backend::WaylandError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(format!("wayland dispatch failed: {error}")),
+            }
+        }
+        queue
+            .dispatch_pending(state)
+            .map_err(|error| format!("wayland dispatch failed: {error}"))?;
+        if state.result.is_some() {
+            return Ok(());
+        }
+    }
 }
 
 /// Picks the index of the requested output name, or the first one for `None`.
