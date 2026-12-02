@@ -317,7 +317,6 @@ pub fn poll(lua: &Lua) -> mlua::Result<Vec<Value>> {
         let outcome = reload(lua, &path, kind);
         let (loaded, failed) = {
             let mut file = file.borrow_mut::<File>()?;
-            file.stamp = fresh;
             match outcome {
                 Ok(data) => {
                     file.data = data.clone();
@@ -344,6 +343,9 @@ pub fn poll(lua: &Lua) -> mlua::Result<Vec<Value>> {
         {
             callback.call::<()>((file.clone(), error))?;
         }
+        // Record the stamp only after the callback succeeded: a callback error
+        // returns early and the next poll retries the same change.
+        file.borrow_mut::<File>()?.stamp = fresh;
     }
     Ok(returns)
 }
@@ -448,6 +450,31 @@ mod tests {
         poll(&lua).unwrap();
         assert_eq!(lua.globals().get::<i32>("LOADED").unwrap(), 1);
         assert_eq!(lua.load("return f.data.value").eval::<i32>().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_callback_error_retries_the_same_change() {
+        let (lua, dir) = setup("callback-retry");
+        let path = dir.join("data.json");
+        std::fs::write(&path, r#"{"value": 1}"#).unwrap();
+        lua.load(
+            r#"
+            FIRES = 0
+            f = riced.file({path = "data.json", onLoaded = function(_, data)
+                FIRES = FIRES + 1
+                if FIRES == 2 then error("boom") end
+                LAST = data.value
+            end})
+            "#,
+        )
+        .exec()
+        .unwrap();
+        std::fs::write(&path, r#"{"value": 2}"#).unwrap();
+        assert!(poll(&lua).is_err());
+        assert_eq!(lua.globals().get::<i32>("FIRES").unwrap(), 2);
+        poll(&lua).unwrap();
+        assert_eq!(lua.globals().get::<i32>("FIRES").unwrap(), 3);
+        assert_eq!(lua.globals().get::<i32>("LAST").unwrap(), 2);
     }
 
     #[test]

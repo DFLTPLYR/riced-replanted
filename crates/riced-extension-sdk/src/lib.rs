@@ -4,7 +4,11 @@ use std::{
     io::{self, BufReader, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -19,6 +23,15 @@ pub use log;
 pub use protocol::{MethodSpec, ToHost, ToPlugin, VERSION};
 
 pub type Handler = Box<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
+
+/// Exit code for a permanent configuration error, such as a rejected
+/// registration. The host stops restarting the extension until its file changes.
+pub const EXIT_CONFIG: i32 = 78;
+/// Calls allowed to run at once; further calls fail instead of spawning threads
+/// without bound.
+const MAX_CALLS: usize = 16;
+/// Replies waiting for the writer thread; bounds memory when the host is slow.
+const WRITE_QUEUE: usize = 64;
 
 /// Keeps complete array entries within a JSON byte budget, including escaping.
 /// Oversized entries are omitted; identifiers and action keys are never rewritten.
@@ -128,7 +141,7 @@ impl Plugin {
 
 /// Context handed to a running extension.
 pub struct Context {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::SyncSender<Vec<u8>>,
     requested: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -191,7 +204,7 @@ where
 
     let mut writer = connect(socket)?;
     let reader = writer.try_clone()?;
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE);
     thread::Builder::new()
         .name("riced-extension-writer".into())
         .stack_size(128 * 1024)
@@ -228,10 +241,19 @@ where
     let requested = Arc::new(Mutex::new(HashSet::new()));
     let reader_requested = Arc::clone(&requested);
     let methods = Arc::new(methods);
+    let active = Arc::new(AtomicUsize::new(0));
     thread::Builder::new()
         .name("riced-extension-reader".into())
         .stack_size(256 * 1024)
-        .spawn(move || read_calls(BufReader::new(reader), methods, replies, reader_requested))?;
+        .spawn(move || {
+            read_calls(
+                BufReader::new(reader),
+                methods,
+                replies,
+                reader_requested,
+                active,
+            )
+        })?;
 
     run(Context { tx, requested });
     Ok(())
@@ -256,8 +278,9 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 fn read_calls(
     mut reader: BufReader<UnixStream>,
     methods: Arc<HashMap<String, Handler>>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::SyncSender<Vec<u8>>,
     requested: Arc<Mutex<HashSet<String>>>,
+    active: Arc<AtomicUsize>,
 ) {
     let mut line = Vec::new();
     loop {
@@ -280,9 +303,14 @@ fn read_calls(
             ToPlugin::Call { id, method, args } => {
                 // Handlers get their own thread so a slow method (a file dialog,
                 // a template hook) cannot delay tray, notification, or menu calls.
-                if let Err(error) =
-                    dispatch_call(Arc::clone(&methods), id, method, args, tx.clone())
-                {
+                if let Err(error) = dispatch_call(
+                    Arc::clone(&methods),
+                    id,
+                    method,
+                    args,
+                    tx.clone(),
+                    Arc::clone(&active),
+                ) {
                     log::error!(target: "extension.call", "cannot start method thread: {error}");
                     if let Ok(line) = encode(&ToHost::Result {
                         id,
@@ -299,7 +327,9 @@ fn read_calls(
             }
             ToPlugin::Error { error } => {
                 log::error!(target: "extension.rejected", "{error}");
-                std::process::exit(1);
+                // A rejection is permanent until the extension changes; exit
+                // with a distinct code so the host stops restarting it.
+                std::process::exit(EXIT_CONFIG);
             }
         }
     }
@@ -312,9 +342,27 @@ fn dispatch_call(
     id: u64,
     method: String,
     args: Vec<Value>,
-    replies: mpsc::Sender<Vec<u8>>,
+    replies: mpsc::SyncSender<Vec<u8>>,
+    active: Arc<AtomicUsize>,
 ) -> io::Result<()> {
-    thread::Builder::new()
+    if active.fetch_add(1, Ordering::AcqRel) >= MAX_CALLS {
+        active.fetch_sub(1, Ordering::AcqRel);
+        // Reply instead of spawning: the caller gets an error and memory and
+        // thread count stay bounded.
+        if let Ok(line) = encode(&ToHost::Result {
+            id,
+            ok: false,
+            result: Value::Null,
+            error: Some(format!(
+                "extension is busy; at most {MAX_CALLS} calls run at once"
+            )),
+        }) {
+            let _ = replies.send(line);
+        }
+        return Ok(());
+    }
+    let running = Arc::clone(&active);
+    let spawned = thread::Builder::new()
         .name("riced-extension-call".into())
         .stack_size(256 * 1024)
         .spawn(move || {
@@ -322,6 +370,7 @@ fn dispatch_call(
                 Some(handler) => handler(&Value::Array(args)),
                 None => Err(format!("unknown method: {method}")),
             };
+            running.fetch_sub(1, Ordering::AcqRel);
             let reply = match result {
                 Ok(result) => ToHost::Result {
                     id,
@@ -342,8 +391,11 @@ fn dispatch_call(
                 }
                 Err(error) => log::error!(target: "extension.encode", "{error}"),
             }
-        })
-        .map(|_| ())
+        });
+    if spawned.is_err() {
+        active.fetch_sub(1, Ordering::AcqRel);
+    }
+    spawned.map(|_| ())
 }
 
 fn encode(message: &ToHost) -> io::Result<Vec<u8>> {
@@ -371,6 +423,7 @@ fn encode(message: &ToHost) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn oversized_replies_return_a_bounded_error_with_the_original_id() {
@@ -441,7 +494,8 @@ mod tests {
 
     #[test]
     fn slow_methods_do_not_delay_other_calls() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE);
+        let active = Arc::new(AtomicUsize::new(0));
         let methods: HashMap<String, Handler> = HashMap::from([
             (
                 "slow".to_owned(),
@@ -462,9 +516,18 @@ mod tests {
             "slow".to_owned(),
             Vec::new(),
             tx.clone(),
+            Arc::clone(&active),
         )
         .unwrap();
-        dispatch_call(Arc::clone(&methods), 2, "fast".to_owned(), Vec::new(), tx).unwrap();
+        dispatch_call(
+            Arc::clone(&methods),
+            2,
+            "fast".to_owned(),
+            Vec::new(),
+            tx,
+            active,
+        )
+        .unwrap();
 
         let reply_id = |line: Vec<u8>| match serde_json::from_slice::<ToHost>(
             &line[..line.len() - 1],

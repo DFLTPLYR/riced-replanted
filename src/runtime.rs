@@ -1059,11 +1059,10 @@ impl App {
             if watch.seen && watch.stamp == stamp {
                 continue;
             }
-            let initialized = watch.seen;
-            watch.seen = true;
-            watch.stamp = stamp;
             // The first observation only records, present file or not.
-            if !initialized {
+            if !watch.seen {
+                watch.seen = true;
+                watch.stamp = stamp;
                 continue;
             }
             // A file that vanished, or is not UTF-8, hands nil to the callback.
@@ -1072,13 +1071,18 @@ impl App {
                 Err(_) => Value::Nil,
             };
             match callback.call::<Value>((self.state.clone(), content)) {
-                Ok(value) => match self.tasks(value) {
-                    Ok(task) => tasks.push(task.chain(Task::done(Message::Reloaded))),
-                    Err(error) => log::error!(
-                        target: "watch.callback",
-                        "watch {raw:?} returned an invalid task: {error}"
-                    ),
-                },
+                Ok(value) => {
+                    // Only a delivered change advances the stamp; a callback
+                    // error retries the same change on the next poll.
+                    self.watches.entry(raw.clone()).or_default().stamp = stamp;
+                    match self.tasks(value) {
+                        Ok(task) => tasks.push(task.chain(Task::done(Message::Reloaded))),
+                        Err(error) => log::error!(
+                            target: "watch.callback",
+                            "watch {raw:?} returned an invalid task: {error}"
+                        ),
+                    }
+                }
                 Err(error) => {
                     log::error!(target: "watch.callback", "watch {raw:?} callback failed: {error}")
                 }
@@ -1400,8 +1404,12 @@ impl App {
         let node = widgets::measure::with_window(Some(id), || {
             self.view.call((self.state.clone(), props))
         })?;
+        // Watch newly required modules once, not the whole package table on
+        // every frame. The 250 ms poll also covers modules loaded in callbacks.
+        if modules::Modules::dirty(&self.lua)? {
+            self.modules.borrow_mut().watch_all(&self.lua)?;
+        }
         let node = layers::hoist_popups(&self.lua, node)?;
-        self.modules.borrow_mut().watch_all(&self.lua)?;
         Ok(node)
     }
 
@@ -2060,31 +2068,22 @@ impl App {
     }
 
     fn subscription(&self) -> mlua::Result<Subscription<Message>> {
-        let value = self.call("subscription", Value::Boolean(true))?;
-        let descriptors = match value {
-            Value::Nil => Vec::new(),
-            Value::Table(table) if table.get::<Option<f64>>("every")?.is_some() => vec![table],
-            Value::Table(table) if table.get::<Option<String>>("type")?.is_some() => vec![table],
-            Value::Table(list) => list
-                .sequence_values::<Table>()
-                .collect::<mlua::Result<Vec<_>>>()?,
-            _ => {
-                return Err(mlua::Error::runtime(
-                    "subscription must return a subscription, a list, or nil",
-                ));
-            }
-        };
-        let mut subscriptions = Vec::new();
-        for descriptor in descriptors {
-            subscriptions.push(self.subscription_item(&descriptor)?);
-        }
-        subscriptions.push(window::events().filter_map(|(id, event)| match event {
+        Ok(Subscription::batch([
+            self.user_subscription()?,
+            self.base_subscription(),
+        ]))
+    }
+
+    /// Subscriptions the daemon needs regardless of the profile: window
+    /// events (close/resize) must survive a broken timer descriptor.
+    fn base_subscription(&self) -> Subscription<Message> {
+        let mut subscriptions = vec![window::events().filter_map(|(id, event)| match event {
             window::Event::Opened { size, .. } | window::Event::Resized(size) => {
                 Some(Message::Resized(id, size))
             }
             window::Event::Closed => Some(Message::WindowClosed(id)),
             _ => None,
-        }));
+        })];
         // Popup surfaces do not repaint on their own cursor motion; refresh the open
         // popup so hover styles update on the next frame.
         if self.popups.iter().any(|popup| !popup.closed) {
@@ -2102,6 +2101,28 @@ impl App {
         // is pending.
         if !self.pending_presses.is_empty() {
             subscriptions.push(iced::time::every(PRESS_TICK).map(|_| Message::FlushPresses));
+        }
+        Subscription::batch(subscriptions)
+    }
+
+    fn user_subscription(&self) -> mlua::Result<Subscription<Message>> {
+        let value = self.call("subscription", Value::Boolean(true))?;
+        let descriptors = match value {
+            Value::Nil => Vec::new(),
+            Value::Table(table) if table.get::<Option<f64>>("every")?.is_some() => vec![table],
+            Value::Table(table) if table.get::<Option<String>>("type")?.is_some() => vec![table],
+            Value::Table(list) => list
+                .sequence_values::<Table>()
+                .collect::<mlua::Result<Vec<_>>>()?,
+            _ => {
+                return Err(mlua::Error::runtime(
+                    "subscription must return a subscription, a list, or nil",
+                ));
+            }
+        };
+        let mut subscriptions = Vec::new();
+        for descriptor in descriptors {
+            subscriptions.push(self.subscription_item(&descriptor)?);
         }
         Ok(Subscription::batch(subscriptions))
     }
@@ -2359,12 +2380,22 @@ impl App {
         let source = match std::fs::read_to_string(&self.path) {
             Ok(source) => source,
             Err(error) => {
-                if self.source.take().is_some() {
-                    return Err(mlua::Error::runtime(format!(
-                        "cannot read {}: {error}",
-                        self.path.display()
-                    )));
+                // Keep the last good source: dropping it would make identical
+                // contents look new and reset app state on the next save.
+                if self.source.is_none() {
+                    return Ok(change);
                 }
+                let message = format!("cannot read {}: {error}", self.path.display());
+                if self.reload_error.as_deref() == Some(message.as_str()) {
+                    return Ok(change);
+                }
+                self.reload_error = Some(message.clone());
+                if matches!(&change, Change::None) {
+                    return Err(mlua::Error::runtime(message));
+                }
+                // Modules already reloaded; redraw them instead of losing the
+                // change with the error.
+                log::warn!(target: "reload.read", "{message}; redrawing changed modules");
                 return Ok(change);
             }
         };
@@ -2638,7 +2669,14 @@ impl App {
         .title(|app: &Rc<RefCell<App>>, id| checked_fallback(app.borrow().title(id), None, "title"))
         .subscription(|app| {
             Subscription::batch([
-                checked_fallback(app.borrow().subscription(), Subscription::none(), "subscription"),
+                // A broken timer descriptor must not take window close/resize
+                // handling down with it, so the base stays unconditional.
+                checked_fallback(
+                    app.borrow().user_subscription(),
+                    Subscription::none(),
+                    "subscription",
+                ),
+                app.borrow().base_subscription(),
                 iced::time::every(Duration::from_millis(250)).map(|_| Message::CheckReload),
                 iced::time::every(Duration::from_millis(100)).map(|_| Message::PollPlugins),
                 // IPC opens surfaces (the launcher): poll it at frame rate so
@@ -3168,6 +3206,33 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_callback_error_retries_the_same_change() {
+        let profile = Profile::new(&[("notes.txt", "one")]);
+        let mut app = load(
+            r#"
+            PROBES, SEEN = 0, nil
+            riced.watch("notes.txt", function(_, content)
+                PROBES = PROBES + 1
+                if PROBES == 1 then error("boom") end
+                SEEN = content
+            end)
+            return riced.daemon({}, 'test', function() end, function() return iced.text('x') end):run()
+            "#,
+            &profile.shell(),
+        )
+        .unwrap();
+        let _ = app.poll_watches().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        profile.write("notes.txt", "changed");
+        let _ = app.poll_watches().unwrap();
+        assert_eq!(app.lua.globals().get::<u32>("PROBES").unwrap(), 1);
+        // The failed delivery left the old stamp, so the change fires again.
+        let _ = app.poll_watches().unwrap();
+        assert_eq!(app.lua.globals().get::<u32>("PROBES").unwrap(), 2);
+        assert_eq!(app.lua.globals().get::<String>("SEEN").unwrap(), "changed");
+    }
+
+    #[test]
     fn log_events_reach_update_once_per_message() {
         let mut app = load(
             r#"
@@ -3299,6 +3364,37 @@ mod tests {
             .expect("a loaded module must still request its redraw");
         assert!(matches!(change, Change::Windows(_)));
         assert_eq!(app.modules.borrow().revision("state"), 1);
+    }
+
+    #[test]
+    fn a_missing_shell_keeps_module_redraws_and_the_source_baseline() {
+        let source = r#"
+            local state = require('state')
+            local app = { value = state.value }
+            function app:update() end
+            function app:view() return iced.text(tostring(app.value)) end
+            return riced.daemon(app, 'test', app.update, app.view):run()
+        "#;
+        let profile = Profile::new(&[("shell.lua", source), ("state.lua", "return {value = 1}")]);
+        let mut app = load(source, &profile.shell()).unwrap();
+        app.view(window::Id::unique()).unwrap();
+        let generation = app.generation;
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        profile.write("state.lua", "return {value = 2}");
+        std::fs::remove_file(profile.shell()).unwrap();
+
+        let change = app
+            .check_reload()
+            .expect("a module change must redraw even when the shell is unreadable");
+        assert!(matches!(change, Change::Windows(_)));
+        assert_eq!(app.modules.borrow().revision("state"), 1);
+
+        // The last good source is still the baseline, so restoring identical
+        // text does not look like an edit and does not reset app state.
+        std::fs::write(profile.shell(), source).unwrap();
+        assert!(matches!(app.check_reload().unwrap(), Change::None));
+        assert_eq!(app.generation, generation);
     }
 
     #[test]
@@ -6424,6 +6520,23 @@ return m";
         )
         .unwrap();
         assert!(app.subscription().is_err());
+    }
+
+    #[test]
+    fn a_broken_subscription_keeps_window_events() {
+        let app = load(
+            r#"
+            local app = {}
+            function app:subscription() return { every = {} } end
+            return riced.daemon(app, 'test', function() end, function() return iced.text('x') end)
+                :subscription(app.subscription):run()
+        "#,
+            Path::new("shell.lua"),
+        )
+        .unwrap();
+        assert!(app.user_subscription().is_err());
+        // Window close/resize handling is not part of the fallible list.
+        assert!(app.base_subscription().units() > 0);
     }
 
     #[test]

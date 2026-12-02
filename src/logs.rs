@@ -194,8 +194,19 @@ pub fn show(profile: &str, previous: bool, clear: bool) -> io::Result<()> {
 fn read_log(path: &Path) -> io::Result<String> {
     let mut file = OpenOptions::new().read(true).open(path)?;
     file.lock_shared()?;
+    let length = file.metadata()?.len();
+    let truncated = length > MAX_LOG_BYTES;
+    if truncated {
+        file.seek(SeekFrom::Start(length - MAX_LOG_BYTES))?;
+    }
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
+    if truncated {
+        // The window starts mid-line; drop the partial first record.
+        if let Some(index) = contents.find('\n') {
+            contents.drain(..=index);
+        }
+    }
     Ok(contents)
 }
 
@@ -238,9 +249,21 @@ fn lock_file(mut lock: impl FnMut() -> io::Result<()>) -> bool {
     }
 }
 
+/// Hard cap for one profile's log; retention prunes by age, but `--log-retention 0`
+/// keeps everything, so a runaway profile must still not fill the runtime dir.
+const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
 fn write_line(sink: &mut Sink, line: &str) {
     if !lock_file(|| sink.file.lock()) {
         return;
+    }
+    if sink
+        .file
+        .metadata()
+        .map(|metadata| metadata.len() >= MAX_LOG_BYTES)
+        .unwrap_or(false)
+    {
+        let _ = sink.file.set_len(0);
     }
     let stamp = now_millis();
     for line in line.split('\n') {

@@ -110,9 +110,10 @@ proxy methods complete without editing the core stub.
 
 Extensions are separate executables that connect back to `riced` over a Unix
 socket. `riced` binds `$XDG_RUNTIME_DIR/riced/config-<device>-<inode>.sock` and
-spawns every executable in `<profile>/extensions/` (an executable file, or a directory
-containing one). A crashed extension is restarted with backoff; removing the
-file stops it. Extensions can also be started manually with `RICED_SOCKET` set.
+spawns every executable named `riced-*` in `<profile>/extensions/` (a top-level
+file, or a file inside one subdirectory). A crashed extension is restarted with
+backoff; an extension rejected as a duplicate or invalid configuration stays
+stopped until its file changes, and removing the file stops it. Extensions can also be started manually with `RICED_SOCKET` set.
 Socket IDs use the configuration directory's device and inode in hexadecimal:
 directory aliases share an instance, while directories with equal names stay distinct.
 Restart existing daemons after upgrading to use the new IPC socket names.

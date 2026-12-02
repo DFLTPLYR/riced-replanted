@@ -890,18 +890,33 @@ fn read_conn(
                 error,
             },
         };
-        // The core polls this queue; a full queue must not stall the socket
-        // reader, or the extension's own reply blocks.
-        match tx.try_send(message) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                log::warn!(target: "extension.backpressure", "extension {id} is sending faster than the shell reads; one reply was dropped");
-            }
-            Err(TrySendError::Disconnected(_)) => break,
+        if !deliver(&tx, message) {
+            break;
         }
     }
     latest.lock().unwrap().remove(&id);
     let _ = tx.send(Incoming::Closed { conn: id });
+}
+
+/// Queues one message without ever losing a correlated reply.
+///
+/// Events are droppable: the store snapshot already keeps only the newest
+/// state, so losing an event under load costs nothing that is not stale.
+/// Results, registrations and closes must arrive, or a Lua callback stays
+/// pending forever; retrying with a blocking send applies backpressure to the
+/// socket reader instead.
+fn deliver(tx: &SyncSender<Incoming>, message: Incoming) -> bool {
+    match tx.try_send(message) {
+        Ok(()) => true,
+        Err(TrySendError::Full(message)) => match &message {
+            Incoming::Event { .. } => {
+                log::warn!(target: "extension.backpressure", "one extension event was dropped; the shell is reading slower than the extension sends");
+                true
+            }
+            _ => tx.send(message).is_ok(),
+        },
+        Err(TrySendError::Disconnected(_)) => false,
+    }
 }
 
 fn write_conn(mut stream: UnixStream, messages: Receiver<Vec<u8>>) {
@@ -927,6 +942,9 @@ struct ChildEntry {
     started: Instant,
     restart_at: Option<Instant>,
     fingerprint: Option<(SystemTime, u64)>,
+    // The extension rejected its configuration; leave it stopped until the
+    // executable changes instead of restarting it forever.
+    permanent: bool,
 }
 
 fn fingerprint(path: &Path) -> Option<(SystemTime, u64)> {
@@ -975,14 +993,17 @@ impl Supervisor {
             if current != entry.fingerprint {
                 entry.fingerprint = current;
                 entry.failures = 0;
+                entry.permanent = false;
                 if entry.child.is_none() {
                     entry.restart_at = Some(now);
                 }
             }
+            let mut permanent = false;
             let exited = match entry.child.as_mut() {
                 Some(child) => match child.try_wait() {
                     Ok(Some(status)) => {
                         log::warn!(target: "extension.exited", "extension {} exited ({status})", path.display());
+                        permanent = status.code() == Some(riced_extension_sdk::EXIT_CONFIG);
                         entry.child = None;
                         true
                     }
@@ -995,13 +1016,24 @@ impl Supervisor {
                 },
                 None => false,
             };
-            if exited {
+            if permanent {
+                log::error!(
+                    target: "extension.rejected",
+                    "extension {} rejected its configuration; fix it or remove the file",
+                    path.display()
+                );
+                entry.permanent = true;
+                entry.restart_at = None;
+            } else if exited {
                 // A child that outlived the full backoff proved itself; a
                 // shorter lifetime keeps the failure count climbing.
                 entry.failures = reset_failures(entry.failures, entry.started.elapsed());
                 entry.restart_at = Some(now + restart_delay(entry.failures));
             }
-            if entry.child.is_none() && entry.restart_at.is_some_and(|at| now >= at) {
+            if !entry.permanent
+                && entry.child.is_none()
+                && entry.restart_at.is_some_and(|at| now >= at)
+            {
                 restart.push(path.clone());
             }
         }
@@ -1026,6 +1058,7 @@ impl Supervisor {
                         started: now,
                         restart_at: None,
                         fingerprint: fingerprint(&path),
+                        permanent: false,
                     },
                 );
                 self.spawn(&path);
@@ -1130,9 +1163,14 @@ fn scan(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    // Only extension binaries are launched; a helper or Lua companion that
+    // happens to be executable must not become a supervised process.
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("riced-"))
+        && fs::metadata(path)
+            .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1392,6 +1430,47 @@ mod tests {
             ToPlugin::Subscribe { fields } => assert_eq!(fields, ["cpu"]),
             _ => panic!("expected subscribe"),
         }
+    }
+
+    #[test]
+    fn full_queue_drops_events_but_never_results() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(deliver(
+            &tx,
+            Incoming::Event {
+                conn: 1,
+                event: Json::Null,
+            }
+        ));
+        // The queue is full; the event is dropped without blocking.
+        assert!(deliver(
+            &tx,
+            Incoming::Event {
+                conn: 1,
+                event: Json::Null,
+            }
+        ));
+
+        // A result blocks until there is room instead of disappearing.
+        let sender = tx.clone();
+        let handle = thread::spawn(move || {
+            deliver(
+                &sender,
+                Incoming::Result {
+                    conn: 1,
+                    id: 7,
+                    ok: true,
+                    result: Json::Null,
+                    error: None,
+                },
+            )
+        });
+        assert!(matches!(rx.recv().unwrap(), Incoming::Event { .. }));
+        match rx.recv().unwrap() {
+            Incoming::Result { id, .. } => assert_eq!(id, 7),
+            _ => panic!("expected the result"),
+        }
+        assert!(handle.join().unwrap());
     }
 
     #[test]
@@ -1910,6 +1989,10 @@ mod tests {
         let companion = root.join("demo/demo.lua");
         fs::write(&companion, "return {}").unwrap();
         fs::set_permissions(&companion, fs::Permissions::from_mode(0o644)).unwrap();
+        // An accidental executable helper is not an extension.
+        let helper = root.join("demo/helper.sh");
+        fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(scan(&root), vec![script.clone()]);
         let mut supervisor = Supervisor::new(
             root.clone(),
@@ -1925,6 +2008,37 @@ mod tests {
         supervisor.poll();
         assert!(!supervisor.children.contains_key(&script));
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_rejected_extension_is_not_restarted_until_it_changes() {
+        let root =
+            std::env::temp_dir().join(format!("riced-supervisor-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("demo")).unwrap();
+        let script = root.join("demo/riced-demo");
+        fs::write(&script, "#!/bin/sh\nexit 78\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut supervisor = Supervisor::new(
+            root.clone(),
+            root.join("socket"),
+            "test".into(),
+            root.clone(),
+        );
+
+        supervisor.poll();
+        // Let the child exit, then poll twice: the second poll would restart
+        // any non-permanent failure.
+        thread::sleep(Duration::from_millis(300));
+        supervisor.poll();
+        let entry = &supervisor.children[&script];
+        assert!(entry.permanent);
+        assert!(entry.restart_at.is_none());
+        supervisor.poll();
+        assert!(supervisor.children[&script].child.is_none());
+
+        supervisor.stop();
         let _ = fs::remove_dir_all(root);
     }
 

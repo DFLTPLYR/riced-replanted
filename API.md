@@ -1192,10 +1192,11 @@ shortcut. It subscribes to key events only while the overlay is open.
 
 #### Writing extensions
 
-Extensions are executables, or directories containing an executable, under
+Extensions are executables named `riced-*`, or directories containing one, under
 `<profile>/extensions/`. `riced` spawns each one, restarts crashed extensions
-with backoff, and stops one when its file is removed. An extension may also be
-started manually with `RICED_SOCKET` set.
+with backoff, and stops one when its file is removed. A registration rejected as
+a duplicate or invalid configuration stops the process until the file changes.
+An extension may also be started manually with `RICED_SOCKET` set.
 
 The SDK is `crates/riced-extension-sdk`. Protocol v1 is newline-delimited JSON
 with a 256 KiB line limit, bounded queues, a `0700` socket directory, and a
@@ -1203,7 +1204,8 @@ with a 256 KiB line limit, bounded queues, a `0700` socket directory, and a
 `shell.lua`.
 
 An SDK method reply that exceeds the line limit returns an error to its caller
-instead of leaving the callback pending.
+instead of leaving the callback pending. At most 16 method calls run at once;
+further calls fail with a busy error instead of spawning unbounded threads.
 
 Extensions can bundle Lua widgets and objects alongside their executable:
 

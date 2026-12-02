@@ -51,6 +51,7 @@ impl Modules {
             local original = require
             local stack = {}
             __riced_dependencies = {}
+            __riced_require_dirty = false
             function require(name)
                 local parent = stack[#stack]
                 if parent then
@@ -62,6 +63,7 @@ impl Modules {
                 local result = table.pack(pcall(original, name))
                 stack[#stack] = nil
                 if not result[1] then error(result[2], 2) end
+                __riced_require_dirty = true
                 return table.unpack(result, 2, result.n)
             end
         "#,
@@ -81,7 +83,16 @@ impl Modules {
                     .insert(name, names(&children)?.into_iter().collect());
             }
         }
+        lua.globals().set("__riced_require_dirty", false)?;
         Ok(())
+    }
+
+    /// Whether a module was required since the last [`Self::watch_all`].
+    pub fn dirty(lua: &Lua) -> mlua::Result<bool> {
+        Ok(lua
+            .globals()
+            .get::<Option<bool>>("__riced_require_dirty")?
+            .unwrap_or(false))
     }
 
     // Preserve table identity so locals captured by shell.lua see new module methods.
