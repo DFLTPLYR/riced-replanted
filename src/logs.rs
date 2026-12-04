@@ -5,11 +5,16 @@
 
 use std::{
     collections::VecDeque,
+    fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -19,13 +24,29 @@ use riced_extension_sdk::log::{LevelFilter, Log, Metadata, Record};
 
 struct Sink {
     path: PathBuf,
+    previous: PathBuf,
     file: File,
     retention: Option<Duration>,
     last_prune: Instant,
-    mirror: bool,
 }
 
-static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+enum Job {
+    Line {
+        stamp: u128,
+        stored: String,
+        mirror: Option<String>,
+    },
+    Flush,
+}
+
+static WRITER: Mutex<Option<SyncSender<Job>>> = Mutex::new(None);
+static MIRROR: AtomicBool = AtomicBool::new(false);
+static COLOR: AtomicBool = AtomicBool::new(false);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Bounded so a runaway logger drops lines instead of growing memory.
+const QUEUE: usize = 4096;
+const BATCH_LINES: usize = 256;
+const BATCH_BYTES: usize = 64 * 1024;
 static LOGGER: Logger = Logger;
 /// Errors and warnings waiting for the shell's `update`, oldest first.
 static EVENTS: Mutex<VecDeque<(log::Level, String, String)>> = Mutex::new(VecDeque::new());
@@ -65,17 +86,22 @@ impl Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let mut sink = SINK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(sink) = sink.as_mut() else {
-            return;
-        };
-        if sink.mirror {
-            let mut stderr = io::stderr().lock();
-            let color = stderr.is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        let stored = format!("[{}]: {}", record.target(), record.args());
+        let mirror = MIRROR.load(Ordering::Relaxed).then(|| {
+            let mut output = Vec::new();
             // A closed stderr must not turn a diagnostic into an application failure.
-            let _ = riced_extension_sdk::logging::write_record(&mut stderr, record, color);
-        }
-        write_line(sink, &format!("[{}]: {}", record.target(), record.args()));
+            let _ = riced_extension_sdk::logging::write_record(
+                &mut output,
+                record,
+                COLOR.load(Ordering::Relaxed),
+            );
+            String::from_utf8_lossy(&output).into_owned()
+        });
+        send(Job::Line {
+            stamp: now_millis(),
+            stored,
+            mirror,
+        });
         if record.level() <= log::Level::Warn {
             push_event(record.level(), record.target(), &record.args().to_string());
         }
@@ -83,13 +109,24 @@ impl Log for Logger {
 
     fn flush(&self) {
         let _ = io::stderr().lock().flush();
-        if let Some(sink) = SINK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_mut()
-        {
-            let _ = sink.file.flush();
+        send(Job::Flush);
+    }
+}
+
+fn send(job: Job) {
+    let writer = WRITER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(writer) = writer.as_ref() else {
+        return;
+    };
+    match writer.try_send(job) {
+        Ok(()) => {}
+        // The writer cannot keep up; drop instead of stalling the caller.
+        Err(TrySendError::Full(_)) => {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
         }
+        Err(TrySendError::Disconnected(_)) => {}
     }
 }
 
@@ -111,40 +148,44 @@ pub fn start(profile: &str, retention: Option<Duration>, mirror: bool) -> io::Re
         .append(true)
         .mode(0o600)
         .open(&path)?;
-    *SINK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Sink {
-        path,
-        file,
-        retention,
-        last_prune: Instant::now(),
-        mirror,
-    });
+    let (sender, jobs) = mpsc::sync_channel(QUEUE);
+    *WRITER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender);
+    MIRROR.store(mirror, Ordering::Relaxed);
+    COLOR.store(
+        io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        Ordering::Relaxed,
+    );
+    thread::Builder::new()
+        .name("riced-logs".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            run(
+                Sink {
+                    path,
+                    previous,
+                    file,
+                    retention,
+                    last_prune: Instant::now(),
+                },
+                jobs,
+            )
+        })?;
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(LevelFilter::Info);
-    if retention.is_some() {
-        thread::Builder::new()
-            .name("riced-logs".into())
-            .stack_size(128 * 1024)
-            .spawn(|| {
-                loop {
-                    thread::sleep(Duration::from_secs(1));
-                    prune();
-                }
-            })?;
-    }
     Ok(())
 }
 
 /// Forwards one line produced by an extension's own logger.
 pub fn external(target: &str, message: &str) {
     let line = format!("[{target}]: {message}");
-    let mut sink = SINK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(sink) = sink.as_mut() else {
-        return;
-    };
-    if sink.mirror {
-        eprintln!("{line}");
-    }
-    write_line(sink, &line);
+    let mirror = MIRROR.load(Ordering::Relaxed).then(|| format!("{line}\n"));
+    send(Job::Line {
+        stamp: now_millis(),
+        stored: line,
+        mirror,
+    });
 }
 
 /// Prints stored logs, or truncates the file when `clear` is set.
@@ -210,25 +251,81 @@ fn read_log(path: &Path) -> io::Result<String> {
     Ok(contents)
 }
 
-/// Drops expired lines from the background prune thread.
-fn prune() {
-    let (path, retention) = {
-        let mut sink = SINK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(sink) = sink.as_mut() else {
-            return;
+/// Owns the log file. Callers only enqueue, so a slow disk or a log flood
+/// never blocks the UI or an extension's stderr reader.
+fn run(mut sink: Sink, jobs: Receiver<Job>) {
+    loop {
+        let first = match jobs.recv_timeout(Duration::from_secs(1)) {
+            Ok(job) => Some(job),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
-        let Some(retention) = sink.retention else {
-            return;
-        };
-        if sink.last_prune.elapsed() < prune_interval(retention) {
-            return;
+        let mut batch = String::new();
+        let mut mirror = String::new();
+        let mut lines = 0;
+        let mut flush = false;
+        let mut disconnected = false;
+        if let Some(job) = first {
+            collect(job, &mut batch, &mut mirror, &mut lines, &mut flush);
         }
-        sink.last_prune = Instant::now();
-        (sink.path.clone(), retention)
-    };
-    // The file lock in `prune_sink` serializes with `write_line` and the CLI,
-    // so SINK is only needed for the clock above.
-    let _ = prune_sink(&path, retention);
+        while lines < BATCH_LINES && batch.len() < BATCH_BYTES {
+            match jobs.try_recv() {
+                Ok(job) => collect(job, &mut batch, &mut mirror, &mut lines, &mut flush),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        let dropped = DROPPED.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            append_line(
+                &mut batch,
+                now_millis(),
+                &format!("log queue full; dropped {dropped} records"),
+            );
+        }
+        if !batch.is_empty() {
+            write_batch(&mut sink, &batch);
+        }
+        if !mirror.is_empty() {
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(mirror.as_bytes());
+            if flush {
+                let _ = stderr.flush();
+            }
+        }
+        if flush {
+            let _ = sink.file.flush();
+        }
+        if let Some(retention) = sink.retention
+            && sink.last_prune.elapsed() >= prune_interval(retention)
+        {
+            sink.last_prune = Instant::now();
+            let _ = prune_sink(&sink.path, retention);
+        }
+        if disconnected {
+            break;
+        }
+    }
+}
+
+fn collect(job: Job, batch: &mut String, mirror: &mut String, lines: &mut usize, flush: &mut bool) {
+    match job {
+        Job::Line {
+            stamp,
+            stored,
+            mirror: text,
+        } => {
+            append_line(batch, stamp, &stored);
+            *lines += 1;
+            if let Some(text) = text {
+                mirror.push_str(&text);
+            }
+        }
+        Job::Flush => *flush = true,
+    }
 }
 
 /// Rewriting the whole file costs more than the lines it removes, so prune
@@ -253,7 +350,13 @@ fn lock_file(mut lock: impl FnMut() -> io::Result<()>) -> bool {
 /// keeps everything, so a runaway profile must still not fill the runtime dir.
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
-fn write_line(sink: &mut Sink, line: &str) {
+fn append_line(batch: &mut String, stamp: u128, line: &str) {
+    for line in line.split('\n') {
+        let _ = writeln!(batch, "{stamp} {line}");
+    }
+}
+
+fn write_batch(sink: &mut Sink, batch: &str) {
     if !lock_file(|| sink.file.lock()) {
         return;
     }
@@ -263,14 +366,39 @@ fn write_line(sink: &mut Sink, line: &str) {
         .map(|metadata| metadata.len() >= MAX_LOG_BYTES)
         .unwrap_or(false)
     {
-        let _ = sink.file.set_len(0);
+        rotate(sink);
     }
-    let stamp = now_millis();
-    for line in line.split('\n') {
-        let _ = writeln!(sink.file, "{stamp} {line}");
-    }
+    let _ = sink.file.write_all(batch.as_bytes());
     let _ = sink.file.flush();
     let _ = sink.file.unlock();
+}
+
+/// Keeps recent records instead of erasing the whole file at the cap. This
+/// replaces the prior run's `.previous.log`, which `start` already limits to one.
+fn rotate(sink: &mut Sink) {
+    if fs::rename(&sink.path, &sink.previous).is_err() {
+        let _ = sink.file.set_len(0);
+        return;
+    }
+    if let Ok(file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&sink.path)
+    {
+        // Keep the new inode locked until `write_batch` finishes; replacing
+        // the old handle releases its lock.
+        if lock_file(|| file.lock()) {
+            sink.file = file;
+        }
+    }
+}
+
+#[cfg(test)]
+fn write_line(sink: &mut Sink, line: &str) {
+    let mut batch = String::new();
+    append_line(&mut batch, now_millis(), line);
+    write_batch(sink, &batch);
 }
 
 fn prune_sink(path: &Path, retention: Duration) -> io::Result<()> {
@@ -329,12 +457,56 @@ mod tests {
             .open(&path)
             .unwrap();
         Sink {
+            previous: path.with_extension("previous.log"),
             path,
             file,
             retention: None,
             last_prune: Instant::now(),
-            mirror: false,
         }
+    }
+
+    #[test]
+    fn writer_thread_drains_queued_lines_before_exiting() {
+        let sink = test_sink("writer");
+        let path = sink.path.clone();
+        let (sender, jobs) = mpsc::sync_channel(8);
+        sender
+            .send(Job::Line {
+                stamp: 1,
+                stored: "[lua]: one".into(),
+                mirror: None,
+            })
+            .unwrap();
+        sender
+            .send(Job::Line {
+                stamp: 2,
+                stored: "[lua]: two".into(),
+                mirror: None,
+            })
+            .unwrap();
+        drop(sender);
+        run(sink, jobs);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "1 [lua]: one\n2 [lua]: two\n"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rotating_keeps_the_previous_file_and_reopens_the_current() {
+        let mut sink = test_sink("rotate");
+        fs::write(&sink.path, "old").unwrap();
+        rotate(&mut sink);
+        assert_eq!(fs::read_to_string(&sink.previous).unwrap(), "old");
+        write_line(&mut sink, "[lua]: new");
+        assert!(
+            fs::read_to_string(&sink.path)
+                .unwrap()
+                .ends_with("[lua]: new\n")
+        );
+        let _ = fs::remove_file(&sink.path);
+        let _ = fs::remove_file(&sink.previous);
     }
 
     #[test]
