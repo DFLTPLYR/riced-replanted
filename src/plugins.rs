@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
@@ -35,8 +35,14 @@ const QUEUE: usize = PENDING_MAX + 16;
 /// Messages waiting to be written to one extension. A full queue means the
 /// extension is not reading its socket; the shell retries the subscription.
 const OUT_QUEUE: usize = 16;
-const POLL_MAX: usize = 256;
+/// Bound one poll's work so an event flood cannot stall a frame; the queue
+/// holds registrations and results, which are never dropped.
+const POLL_MAX: usize = 64;
+/// Extensions are a handful of processes; this only stops a runaway client
+/// from spawning reader threads without bound.
+const MAX_CONNECTIONS: usize = 64;
 const SCAN_EVERY: Duration = Duration::from_secs(1);
+const FINGERPRINT_EVERY: Duration = Duration::from_secs(1);
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(32);
 
@@ -787,6 +793,7 @@ fn listen(socket: &Path) -> io::Result<(Receiver<Incoming>, Arc<AtomicBool>, fs:
     let thread_latest = Arc::clone(&latest);
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
+    let active = Arc::new(AtomicUsize::new(0));
     thread::Builder::new()
         .name("riced-plugins".into())
         .stack_size(128 * 1024)
@@ -795,15 +802,27 @@ fn listen(socket: &Path) -> io::Result<(Receiver<Incoming>, Arc<AtomicBool>, fs:
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if active.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+                            active.fetch_sub(1, Ordering::Relaxed);
+                            log::warn!(
+                                target: "extension.connections",
+                                "refused an extension connection: {MAX_CONNECTIONS} already open"
+                            );
+                            continue;
+                        }
                         let id = next;
                         next += 1;
                         let tx = tx.clone();
                         let stop = thread_stop.clone();
                         let latest = Arc::clone(&thread_latest);
+                        let guard = ConnectionGuard(Arc::clone(&active));
                         let _ = thread::Builder::new()
                             .name(format!("riced-plugin-{id}"))
                             .stack_size(256 * 1024)
-                            .spawn(move || read_conn(stream, id, tx, stop, latest));
+                            .spawn(move || {
+                                let _guard = guard;
+                                read_conn(stream, id, tx, stop, latest);
+                            });
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
@@ -813,6 +832,14 @@ fn listen(socket: &Path) -> io::Result<(Receiver<Incoming>, Arc<AtomicBool>, fs:
             }
         })?;
     Ok((rx, stop, lock, latest))
+}
+
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn read_conn(
@@ -934,6 +961,7 @@ struct Supervisor {
     profile_dir: PathBuf,
     children: HashMap<PathBuf, ChildEntry>,
     last_scan: Instant,
+    last_fingerprint: Instant,
 }
 
 struct ChildEntry {
@@ -973,29 +1001,37 @@ impl Supervisor {
             profile_dir,
             children: HashMap::new(),
             last_scan: Instant::now() - SCAN_EVERY,
+            last_fingerprint: Instant::now() - FINGERPRINT_EVERY,
         }
     }
 
     fn poll(&mut self) {
         let now = Instant::now();
+        // Stat each extension once a second, not on every 100 ms poll.
+        let fingerprint_due = now.duration_since(self.last_fingerprint) >= FINGERPRINT_EVERY;
+        if fingerprint_due {
+            self.last_fingerprint = now;
+        }
         let mut removed = Vec::new();
         let mut restart = Vec::new();
         for (path, entry) in &mut self.children {
-            if !path.exists() {
-                if let Some(mut child) = entry.child.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+            if fingerprint_due {
+                if !path.exists() {
+                    if let Some(mut child) = entry.child.take() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    removed.push(path.clone());
+                    continue;
                 }
-                removed.push(path.clone());
-                continue;
-            }
-            let current = fingerprint(path);
-            if current != entry.fingerprint {
-                entry.fingerprint = current;
-                entry.failures = 0;
-                entry.permanent = false;
-                if entry.child.is_none() {
-                    entry.restart_at = Some(now);
+                let current = fingerprint(path);
+                if current != entry.fingerprint {
+                    entry.fingerprint = current;
+                    entry.failures = 0;
+                    entry.permanent = false;
+                    if entry.child.is_none() {
+                        entry.restart_at = Some(now);
+                    }
                 }
             }
             let mut permanent = false;
@@ -2005,6 +2041,8 @@ mod tests {
         assert!(supervisor.children.get(&script).unwrap().child.is_some());
 
         fs::remove_file(&script).unwrap();
+        // Fingerprints are checked once a second; force the next poll due.
+        supervisor.last_fingerprint = Instant::now() - FINGERPRINT_EVERY;
         supervisor.poll();
         assert!(!supervisor.children.contains_key(&script));
 
