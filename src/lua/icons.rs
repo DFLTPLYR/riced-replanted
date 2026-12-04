@@ -2,7 +2,14 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     env,
     hash::{Hash, Hasher},
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -301,8 +308,18 @@ fn thumbnail_root() -> Option<PathBuf> {
 }
 
 /// Downscales a raster icon to `pixels` and caches it by source path, size,
-/// and mtime. Returns None for vector icons and decode or write failures.
+/// and stat. Returns None for vector icons and decode or write failures.
 fn thumbnail_path(source: &Path, pixels: u32, cache: &Path) -> Option<PathBuf> {
+    let target = thumbnail_target(source, pixels, cache)?;
+    if target.is_file() {
+        return Some(target);
+    }
+    generate_thumbnail(source, pixels, &target).then_some(target)
+}
+
+/// Cache file name for a source and size; includes ctime so a same-size
+/// rewrite within the mtime resolution still invalidates the thumbnail.
+fn thumbnail_target(source: &Path, pixels: u32, cache: &Path) -> Option<PathBuf> {
     let format = source.extension()?.to_str()?.to_ascii_lowercase();
     if !matches!(
         format.as_str(),
@@ -320,22 +337,117 @@ fn thumbnail_path(source: &Path, pixels: u32, cache: &Path) -> Option<PathBuf> {
     source.hash(&mut hasher);
     metadata.len().hash(&mut hasher);
     modified.hash(&mut hasher);
+    metadata.ctime().hash(&mut hasher);
+    metadata.ctime_nsec().hash(&mut hasher);
     pixels.hash(&mut hasher);
-    let target = cache.join(format!("{:016x}.png", hasher.finish()));
-    if target.is_file() {
-        return Some(target);
-    }
+    Some(cache.join(format!("{:016x}.png", hasher.finish())))
+}
 
-    let image = image::open(source).ok()?;
-    std::fs::create_dir_all(cache).ok()?;
-    let temp = cache.join(format!(".{}.tmp", std::process::id()));
-    image
+fn generate_thumbnail(source: &Path, pixels: u32, target: &Path) -> bool {
+    let Ok(image) = image::open(source) else {
+        return false;
+    };
+    let Some(cache) = target.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(cache).is_err() {
+        return false;
+    }
+    static TEMP: AtomicU64 = AtomicU64::new(0);
+    let temp = cache.join(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    if image
         .thumbnail(pixels, pixels)
         .save_with_format(&temp, image::ImageFormat::Png)
-        .ok()?;
-    std::fs::rename(&temp, &target).ok()?;
+        .is_err()
+    {
+        let _ = std::fs::remove_file(&temp);
+        return false;
+    }
+    if std::fs::rename(&temp, target).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return false;
+    }
     prune(cache);
-    Some(target)
+    true
+}
+
+/// One background writer for the whole process. Lua reloads install new
+/// `icon_path` closures but reuse the same worker and cache.
+static THUMBNAILS: OnceLock<Thumbnails> = OnceLock::new();
+static READY: std::sync::LazyLock<Arc<AtomicU64>> =
+    std::sync::LazyLock::new(|| Arc::new(AtomicU64::new(0)));
+
+/// True when at least one thumbnail finished since the last check.
+pub(crate) fn thumbnails_ready() -> bool {
+    READY.swap(0, Ordering::Relaxed) > 0
+}
+
+#[derive(Clone)]
+struct Thumbnails {
+    sender: SyncSender<Job>,
+    pending: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+struct Job {
+    source: PathBuf,
+    pixels: u32,
+    target: PathBuf,
+}
+
+impl Thumbnails {
+    fn new(ready: Arc<AtomicU64>) -> Self {
+        let (sender, jobs) = mpsc::sync_channel(64);
+        let pending = Arc::new(Mutex::new(HashSet::new()));
+        let worker_pending = Arc::clone(&pending);
+        let _ = thread::Builder::new()
+            .name("riced-thumbnails".into())
+            .stack_size(256 * 1024)
+            .spawn(move || worker(jobs, worker_pending, ready));
+        Self { sender, pending }
+    }
+
+    /// Queues a thumbnail unless the same target is already in flight.
+    fn request(&self, source: &Path, pixels: u32, target: PathBuf) -> bool {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Bound failed decodes; they stay pending to avoid retrying every view.
+        if pending.len() >= 1024 {
+            return false;
+        }
+        if !pending.insert(target.clone()) {
+            return true;
+        }
+        let job = Job {
+            source: source.to_owned(),
+            pixels,
+            target: target.clone(),
+        };
+        if self.sender.try_send(job).is_err() {
+            pending.remove(&target);
+            return false;
+        }
+        true
+    }
+}
+
+fn worker(jobs: Receiver<Job>, pending: Arc<Mutex<HashSet<PathBuf>>>, ready: Arc<AtomicU64>) {
+    while let Ok(job) = jobs.recv() {
+        if job.target.is_file() || generate_thumbnail(&job.source, job.pixels, &job.target) {
+            ready.fetch_add(1, Ordering::Relaxed);
+            pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&job.target);
+        }
+        // A failed decode keeps its pending entry, so a broken icon is not
+        // retried on every view; a changed source hashes to a new target.
+    }
 }
 
 /// Keeps the thumbnail cache bounded by removing the oldest files.
@@ -365,7 +477,7 @@ fn prune(cache: &Path) {
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let (roots, pixmaps) = search_paths();
-    install_with_paths(lua, roots, pixmaps, thumbnail_root())
+    install_with_paths(lua, roots, pixmaps, thumbnail_root(), true)
 }
 
 fn install_with_paths(
@@ -373,7 +485,13 @@ fn install_with_paths(
     roots: Vec<PathBuf>,
     pixmaps: Vec<PathBuf>,
     cache: Option<PathBuf>,
+    background: bool,
 ) -> mlua::Result<()> {
+    let worker = (background && cache.is_some()).then(|| {
+        THUMBNAILS
+            .get_or_init(|| Thumbnails::new(Arc::clone(&READY)))
+            .clone()
+    });
     let iced: Table = lua.globals().get("iced")?;
     iced.set("icon_theme", "hicolor")?;
     let theme_roots = roots.clone();
@@ -410,7 +528,19 @@ fn install_with_paths(
                 let path = if wants_thumbnail {
                     cache
                         .as_deref()
-                        .and_then(|cache| thumbnail_path(&path, pixels, cache))
+                        .and_then(|cache| match &worker {
+                            Some(worker) => {
+                                let target = thumbnail_target(&path, pixels, cache)?;
+                                if target.is_file() {
+                                    return Some(target);
+                                }
+                                // Build off-thread; keep the source path until
+                                // the shell's next check redraws with the copy.
+                                let _ = worker.request(&path, pixels, target);
+                                None
+                            }
+                            None => thumbnail_path(&path, pixels, cache),
+                        })
                         .unwrap_or(path)
                 } else {
                     path
@@ -485,6 +615,7 @@ mod tests {
                 vec![self.0.join("user"), self.0.join("system")],
                 vec![self.0.join("pixmaps")],
                 Some(self.0.join("cache")),
+                false,
             )
             .unwrap();
             lua.globals().set("root", self.0.to_str().unwrap()).unwrap();
@@ -629,6 +760,25 @@ mod tests {
             1,
             "one source produces one cached thumbnail"
         );
+    }
+
+    #[test]
+    fn background_thumbnails_finish_off_the_calling_thread() {
+        let icons = Icons::new();
+        icons.png("icon.png", 96, 96);
+        let source = icons.0.join("icon.png");
+        let cache = icons.0.join("cache");
+        let ready = Arc::new(AtomicU64::new(0));
+        let worker = Thumbnails::new(Arc::clone(&ready));
+        let target = thumbnail_target(&source, 24, &cache).unwrap();
+        assert!(worker.request(&source, 24, target.clone()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !target.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(target.is_file());
+        assert_eq!(image::image_dimensions(&target).unwrap(), (24, 24));
+        assert!(ready.load(Ordering::Relaxed) > 0);
     }
 
     #[test]

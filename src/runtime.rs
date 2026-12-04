@@ -2365,7 +2365,7 @@ impl App {
         let change = self.reload_modules()?;
         // The first view runs before layout, so `iced.bounds` is empty until the
         // first draw. Rebuild once when recorded bounds appear or change.
-        let change = if widgets::measure::take_changed() {
+        let change = if widgets::measure::take_changed() || crate::lua::thumbnails_ready() {
             Change::All
         } else {
             change

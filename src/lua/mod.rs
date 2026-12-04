@@ -2,6 +2,8 @@
 
 mod icons;
 
+pub(crate) use icons::thumbnails_ready;
+
 const PARTS: &[(&str, &str)] = &[
     ("daemon", include_str!("daemon.lua")),
     ("plugins", include_str!("plugins.lua")),
