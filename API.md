@@ -491,9 +491,10 @@ file's stat, the new contents replace `data` and `onLoaded` runs again; its
 return value behaves like an `update` return value, so the UI redraws. A change
 that fails to read or parse keeps the last good `data`, reports `onError`, and
 refuses `save` until `file:write` replaces the data — an external edit never
-silently destroys the file, and saving after a clean external change overwrites
-the file with your `data`. Watched Lua modules and `riced.watch` cover raw text
-and non-JSON/TOML files.
+silently destroys the file. `save` also refuses when the file changed on disk
+since the last poll; `file:write` is the explicit override. After a clean
+external change has been loaded, saving overwrites the file with your `data`.
+Watched Lua modules and `riced.watch` cover raw text and non-JSON/TOML files.
 
 Callbacks run during construction, so they run before the daemon starts. A file
 created as empty gets `onLoaded`, not `onError`. TOML requires a table at the top

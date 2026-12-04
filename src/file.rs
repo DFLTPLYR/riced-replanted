@@ -125,23 +125,33 @@ impl UserData for File {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method_mut("save", |lua, file, ()| Ok(file.save(lua)));
+        methods.add_method_mut("save", |lua, file, ()| Ok(file.save(lua, false)));
         methods.add_method_mut("write", |lua, file, value: Option<Value>| {
             if let Some(value) = value {
                 file.data = value;
                 file.load_error = false;
             }
-            Ok(file.save(lua))
+            Ok(file.save(lua, true))
         });
     }
 }
 
 impl File {
     /// Writes `data`. Returns `true` or `false, error`; file errors are not fatal.
-    fn save(&mut self, lua: &Lua) -> (bool, Option<String>) {
+    /// `force` skips the external-change check for `file:write`, which is the
+    /// documented way to replace a file that failed to load.
+    fn save(&mut self, lua: &Lua, force: bool) -> (bool, Option<String>) {
         if self.load_error {
             let error = format!(
                 "{} failed to load; replace its contents with file:write(value) before saving",
+                self.path.display()
+            );
+            self.error = Some(error.clone());
+            return (false, Some(error));
+        }
+        if !force && shell_stamp(&self.path) != self.stamp {
+            let error = format!(
+                "{} changed on disk; reload before saving",
                 self.path.display()
             );
             self.error = Some(error.clone());
@@ -397,6 +407,30 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "{\n  \"value\": 2\n}"
         );
+    }
+
+    #[test]
+    fn saving_after_an_external_change_refuses_instead_of_clobbering() {
+        let (lua, dir) = setup("save-conflict");
+        let path = dir.join("data.json");
+        std::fs::write(&path, r#"{"value": 1}"#).unwrap();
+        lua.load(
+            r#"
+            f = riced.file({path = "data.json"})
+            f.data.value = 2
+            "#,
+        )
+        .exec()
+        .unwrap();
+        std::fs::write(&path, r#"{"value": 9}"#).unwrap();
+        let ok: (bool, Option<String>) = lua.load("return f:save()").eval().unwrap();
+        assert!(!ok.0);
+        assert!(ok.1.unwrap().contains("changed on disk"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"value": 9}"#);
+        // `write` is the explicit override and still saves.
+        lua.load("assert(f:write({ value = 3 }))").exec().unwrap();
+        let saved: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["value"], 3);
     }
 
     #[test]
