@@ -3,6 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -391,9 +392,9 @@ pub struct App {
     // during the trial are applied only on success, so a failed reload does
     // not destroy widget state for windows it rolls back.
     deferred_forgets: Option<Vec<window::Id>>,
-    // (mtime, size) of shell.lua at the last read; the 250 ms check reloads
-    // only when this stat changes.
-    shell_stamp: (Option<std::time::SystemTime>, u64),
+    // (mtime, size, ctime) of shell.lua at the last read; the 250 ms check
+    // reloads only when this stat changes.
+    shell_stamp: Stamp,
     // riced.watch tracking: last seen stat per registered path. Entries for
     // paths that come back after a reload keep their stamps, so an unchanged
     // file does not fire again.
@@ -403,6 +404,10 @@ pub struct App {
     log_events: HashMap<(String, String), Instant>,
     // Presses held past their `on_press_delay`, waiting for their timer.
     pending_presses: Vec<PendingPress>,
+    // Descriptors from the last Lua `subscription` call. Timer-only polls reuse
+    // them, so an idle shell does not re-run the Lua callback at frame rate.
+    subscription_cache: Option<Vec<Table>>,
+    subscription_dirty: bool,
 }
 
 impl App {
@@ -413,10 +418,19 @@ impl App {
     }
 }
 
-// (mtime, size) of a file, for stat-first reload checks.
-pub(crate) fn shell_stamp(path: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+/// File identity used for reload checks. ctime catches same-size rewrites
+/// within the mtime resolution of the filesystem.
+pub(crate) type Stamp = (Option<std::time::SystemTime>, u64, i64, i64);
+
+pub(crate) fn shell_stamp(path: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.modified().ok(), metadata.len()))
+    Some((
+        metadata.modified().ok(),
+        metadata.len(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ))
 }
 
 // Watch registration state: `seen` separates the silent first observation
@@ -424,7 +438,7 @@ pub(crate) fn shell_stamp(path: &Path) -> Option<(Option<std::time::SystemTime>,
 #[derive(Default)]
 struct WatchStamp {
     seen: bool,
-    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    stamp: Option<Stamp>,
 }
 
 // Startup errors after loading are fatal; runtime callbacks fall back.
@@ -435,10 +449,42 @@ pub(crate) fn checked<T>(result: mlua::Result<T>) -> T {
     })
 }
 
+/// The same fallback error can repeat on every message; log it once a minute
+/// with a count instead of turning a Lua typo into a disk writer.
+static FALLBACK_ERROR: Mutex<Option<(String, Instant, u64)>> = Mutex::new(None);
+const FALLBACK_REPEAT: Duration = Duration::from_secs(60);
+
 // Degrade one update/render/theme/title/subscription into its fallback instead of exiting.
 pub(crate) fn checked_fallback<T>(result: mlua::Result<T>, fallback: T, integer: &str) -> T {
     result.unwrap_or_else(|error| {
-        log::error!(target: "runtime.error", "falling back after {integer} error: {error}");
+        let message = format!("falling back after {integer} error: {error}");
+        let mut last = FALLBACK_ERROR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let repeats = match last.as_mut() {
+            Some((previous, at, count))
+                if *previous == message && at.elapsed() < FALLBACK_REPEAT =>
+            {
+                *count = count.saturating_add(1);
+                None
+            }
+            _ => {
+                let repeats = last
+                    .take()
+                    .filter(|(previous, _, _)| *previous == message)
+                    .map_or(0, |(_, _, count)| count);
+                *last = Some((message.clone(), Instant::now(), 0));
+                Some(repeats)
+            }
+        };
+        match repeats {
+            None => {}
+            Some(0) => log::error!(target: "runtime.error", "{message}"),
+            Some(count) => log::error!(
+                target: "runtime.error",
+                "{message} (repeated {count} more times)"
+            ),
+        }
         fallback
     })
 }
@@ -634,9 +680,11 @@ pub fn load_with_plugins(
         watches: HashMap::new(),
         log_events: HashMap::new(),
         pending_presses: Vec::new(),
+        subscription_cache: None,
+        subscription_dirty: true,
         restart: None,
         deferred_forgets: None,
-        shell_stamp: shell_stamp(path).unwrap_or((None, 0)),
+        shell_stamp: shell_stamp(path).unwrap_or((None, 0, 0, 0)),
     };
     for name in [
         "title",
@@ -697,6 +745,14 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> mlua::Result<Task<Message>> {
+        // Timer polls below only touch user state when they report work; marking
+        // them dirty would re-run the Lua subscription callback on every poll.
+        if !matches!(
+            message,
+            Message::CheckReload | Message::PollPlugins | Message::PollIpc
+        ) {
+            self.subscription_dirty = true;
+        }
         if let Message::WindowClosed(id) = message {
             return self.window_closed(id);
         }
@@ -1011,6 +1067,9 @@ impl App {
                 }
             }
         }
+        if changed || fired {
+            self.subscription_dirty = true;
+        }
         Ok((changed || fired, Task::batch(tasks)))
     }
 
@@ -1032,6 +1091,7 @@ impl App {
             }
         }
         if handled {
+            self.subscription_dirty = true;
             if let Err(error) = self.reconcile_layers() {
                 log::error!(target: "ipc.surface", "IPC changed surfaces but the view is invalid: {error}");
             } else {
@@ -1070,7 +1130,10 @@ impl App {
                 Ok(text) => Value::String(self.lua.create_string(&text)?),
                 Err(_) => Value::Nil,
             };
-            match callback.call::<Value>((self.state.clone(), content)) {
+            let result = callback.call::<Value>((self.state.clone(), content));
+            // The callback may have changed state even when it returned an error.
+            self.subscription_dirty = true;
+            match result {
                 Ok(value) => {
                     // Only a delivered change advances the stamp; a callback
                     // error retries the same change on the next poll.
@@ -1100,6 +1163,8 @@ impl App {
         if events.is_empty() {
             return Ok(Task::none());
         }
+        // The event handler may change state the subscription reads.
+        self.subscription_dirty = true;
         self.log_events.retain(|_, at| at.elapsed() < REPEAT);
         // Bound the dedup map: at most 256 distinct log lines survive, so a
         // pathological profile cannot grow it without limit.
@@ -1172,8 +1237,12 @@ impl App {
     /// Runs `riced.file` mount reloads; an `onLoaded` return behaves like an
     /// update return.
     fn poll_files(&mut self) -> mlua::Result<Task<Message>> {
+        let (fired, loaded) = crate::file::poll(&self.lua)?;
+        if fired {
+            self.subscription_dirty = true;
+        }
         let mut tasks = Vec::new();
-        for value in crate::file::poll(&self.lua)? {
+        for value in loaded {
             match self.tasks(value) {
                 Ok(task) => tasks.push(task.chain(Task::done(Message::Reloaded))),
                 Err(error) => log::error!(
@@ -1202,6 +1271,7 @@ impl App {
     }
 
     fn new_shell(&mut self, info: ShellInfo) -> Option<Message> {
+        self.subscription_dirty = true;
         let kind = SurfaceKind::from_shell(info.shell);
         if !kind.declared() {
             self.extras.borrow_mut().insert(info.window, kind);
@@ -1854,6 +1924,7 @@ impl App {
     }
 
     fn reload_tasks(&mut self, change: Change) -> Task<Message> {
+        self.subscription_dirty = true;
         let surfaces = self.surface_tasks();
         surfaces.chain(match change {
             Change::All => Task::done(Message::Reloaded),
@@ -2067,7 +2138,7 @@ impl App {
         Ok(style)
     }
 
-    fn subscription(&self) -> mlua::Result<Subscription<Message>> {
+    fn subscription(&mut self) -> mlua::Result<Subscription<Message>> {
         Ok(Subscription::batch([
             self.user_subscription()?,
             self.base_subscription(),
@@ -2105,7 +2176,12 @@ impl App {
         Subscription::batch(subscriptions)
     }
 
-    fn user_subscription(&self) -> mlua::Result<Subscription<Message>> {
+    fn user_subscription(&mut self) -> mlua::Result<Subscription<Message>> {
+        if !self.subscription_dirty
+            && let Some(descriptors) = self.subscription_cache.clone()
+        {
+            return self.subscription_batch(&descriptors);
+        }
         let value = self.call("subscription", Value::Boolean(true))?;
         let descriptors = match value {
             Value::Nil => Vec::new(),
@@ -2120,9 +2196,15 @@ impl App {
                 ));
             }
         };
-        let mut subscriptions = Vec::new();
+        self.subscription_cache = Some(descriptors.clone());
+        self.subscription_dirty = false;
+        self.subscription_batch(&descriptors)
+    }
+
+    fn subscription_batch(&self, descriptors: &[Table]) -> mlua::Result<Subscription<Message>> {
+        let mut subscriptions = Vec::with_capacity(descriptors.len());
         for descriptor in descriptors {
-            subscriptions.push(self.subscription_item(&descriptor)?);
+            subscriptions.push(self.subscription_item(descriptor)?);
         }
         Ok(Subscription::batch(subscriptions))
     }
@@ -2668,22 +2750,25 @@ impl App {
         )
         .title(|app: &Rc<RefCell<App>>, id| checked_fallback(app.borrow().title(id), None, "title"))
         .subscription(|app| {
+            let mut app = app.borrow_mut();
+            // A broken timer descriptor must not take window close/resize
+            // handling down with it, so the base stays unconditional.
+            let user = checked_fallback(
+                app.user_subscription(),
+                Subscription::none(),
+                "subscription",
+            );
+            let base = app.base_subscription();
             Subscription::batch([
-                // A broken timer descriptor must not take window close/resize
-                // handling down with it, so the base stays unconditional.
-                checked_fallback(
-                    app.borrow().user_subscription(),
-                    Subscription::none(),
-                    "subscription",
-                ),
-                app.borrow().base_subscription(),
+                user,
+                base,
                 iced::time::every(Duration::from_millis(250)).map(|_| Message::CheckReload),
                 iced::time::every(Duration::from_millis(100)).map(|_| Message::PollPlugins),
-                // IPC opens surfaces (the launcher): poll it at frame rate so
-                // a hotkey maps the layer instead of waiting out the reload poll.
+                // IPC opens surfaces (the launcher). 20 Hz keeps a hotkey
+                // responsive while cutting idle wakeups by two thirds.
                 // shortcut: still a poll; send commands over the socket to wake
-                // the loop if 60 Hz idling ever matters.
-                iced::time::every(Duration::from_millis(16)).map(|_| Message::PollIpc),
+                // the loop if 20 Hz idling ever matters.
+                iced::time::every(Duration::from_millis(50)).map(|_| Message::PollIpc),
             ])
         })
         .theme(|app: &Rc<RefCell<App>>, id| checked_fallback(app.borrow().theme(id), Theme::Dark, "theme"))
@@ -6206,8 +6291,33 @@ return m";
     }
 
     #[test]
+    fn subscription_descriptors_are_reused_until_state_changes() {
+        let mut app = load(
+            r#"
+            CALLS = 0
+            local app = {}
+            function app:subscription()
+                CALLS = CALLS + 1
+                return iced.every(1000)
+            end
+            return riced.daemon(app, 'test', function() end, function() return iced.text('x') end)
+                :subscription(app.subscription):run()
+        "#,
+            Path::new("shell.lua"),
+        )
+        .unwrap();
+        let _ = app.subscription().unwrap();
+        let _ = app.subscription().unwrap();
+        assert_eq!(app.lua.globals().get::<i32>("CALLS").unwrap(), 1);
+        // A real message can change what the callback reads.
+        let _ = app.update(Message::Tick).unwrap();
+        let _ = app.subscription().unwrap();
+        assert_eq!(app.lua.globals().get::<i32>("CALLS").unwrap(), 2);
+    }
+
+    #[test]
     fn timer_subscription_validates_interval() {
-        let app = load("return riced.daemon({}, 'test', function() end, function() end):subscription(function() return iced.every(1000) end):run()", Path::new("shell.lua")).unwrap();
+        let mut app = load("return riced.daemon({}, 'test', function() end, function() end):subscription(function() return iced.every(1000) end):run()", Path::new("shell.lua")).unwrap();
         assert!(app.subscription().is_ok());
         app.options
             .set(
@@ -6218,6 +6328,7 @@ return m";
                     .unwrap(),
             )
             .unwrap();
+        app.subscription_dirty = true;
         assert!(app.subscription().is_err());
     }
 
@@ -6489,7 +6600,7 @@ return m";
 
     #[test]
     fn subscription_lists_build_and_validate() {
-        let app = load(
+        let mut app = load(
             r#"
             local app = {}
             function app:subscription()
@@ -6509,7 +6620,7 @@ return m";
         .unwrap();
         let _ = app.subscription().unwrap();
 
-        let app = load(
+        let mut app = load(
             r#"
             local app = {}
             function app:subscription() return { type = 'bogus' } end
@@ -6524,7 +6635,7 @@ return m";
 
     #[test]
     fn a_broken_subscription_keeps_window_events() {
-        let app = load(
+        let mut app = load(
             r#"
             local app = {}
             function app:subscription() return { every = {} } end

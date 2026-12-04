@@ -3,7 +3,6 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 use mlua::{
@@ -107,7 +106,7 @@ struct File {
     // fallback table would overwrite the user's real contents.
     load_error: bool,
     // Stat at the last read; the poll re-reads only when this changed.
-    stamp: Option<(Option<SystemTime>, u64)>,
+    stamp: Option<crate::runtime::Stamp>,
 }
 
 impl UserData for File {
@@ -294,15 +293,17 @@ fn reload(lua: &Lua, path: &Path, kind: Kind) -> Result<Value, String> {
 }
 
 /// Re-reads live `riced.file` mounts whose stat changed since the last read
-/// and re-runs `onLoaded` with the fresh data (or `onError`). Returns every
-/// `onLoaded` return value; the caller runs them as tasks.
-pub fn poll(lua: &Lua) -> mlua::Result<Vec<Value>> {
+/// and re-runs `onLoaded` with the fresh data (or `onError`). Returns whether
+/// a mount fired, plus every `onLoaded` return value; the caller runs them as
+/// tasks.
+pub fn poll(lua: &Lua) -> mlua::Result<(bool, Vec<Value>)> {
     let instances: Table = lua.named_registry_value("riced.files")?;
     let entries: Vec<Table> = instances
         .pairs::<mlua::Integer, Table>()
         .filter_map(|pair| pair.ok())
         .map(|(_, entry)| entry)
         .collect();
+    let mut fired = false;
     let mut returns = Vec::new();
     for entry in entries {
         let file: AnyUserData = entry.get("file")?;
@@ -314,6 +315,7 @@ pub fn poll(lua: &Lua) -> mlua::Result<Vec<Value>> {
         if fresh == stamp {
             continue;
         }
+        fired = true;
         let outcome = reload(lua, &path, kind);
         let (loaded, failed) = {
             let mut file = file.borrow_mut::<File>()?;
@@ -347,7 +349,7 @@ pub fn poll(lua: &Lua) -> mlua::Result<Vec<Value>> {
         // returns early and the next poll retries the same change.
         file.borrow_mut::<File>()?.stamp = fresh;
     }
-    Ok(returns)
+    Ok((fired, returns))
 }
 
 #[cfg(test)]
