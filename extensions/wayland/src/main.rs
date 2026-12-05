@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
     protocol::{
+        wl_callback::WlCallback,
         wl_output,
         wl_registry::{self, WlRegistry},
         wl_seat::WlSeat,
@@ -118,7 +119,11 @@ fn apply_idle_timeout(requests: &mut Requests, seconds: u64) -> Result<(), Strin
     if !requests.idle_capable {
         return Err("compositor has no ext-idle-notify-v1".to_owned());
     }
-    requests.idle_timeout = seconds;
+    // Arming happens on the event loop; waking it lets a quiet compositor apply
+    // the new timeout without waiting for an unrelated event.
+    if requests.store_idle_timeout(seconds) {
+        requests.wake()?;
+    }
     Ok(())
 }
 
@@ -135,9 +140,31 @@ struct Requests {
     idle_capable: bool,
     // Idle timeout in seconds, configured from Lua; survives reconnects.
     idle_timeout: Option<u32>,
+    // Set while connected so the method thread can wake the event loop.
+    queue: Option<QueueHandle<Wayland>>,
 }
 
 impl Requests {
+    fn store_idle_timeout(&mut self, seconds: Option<u32>) -> bool {
+        if self.idle_timeout == seconds {
+            return false;
+        }
+        self.idle_timeout = seconds;
+        true
+    }
+
+    /// Makes `blocking_dispatch` return so `sync_requests` re-arms idle.
+    fn wake(&self) -> Result<(), String> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or_else(|| "wayland is not connected".to_owned())?;
+        if let Some(qh) = &self.queue {
+            connection.display().sync(qh, ());
+        }
+        connection.flush().map_err(|error| error.to_string())
+    }
+
     fn clear(&mut self) {
         let idle_timeout = self.idle_timeout;
         *self = Self::default();
@@ -363,10 +390,57 @@ struct Group {
     capabilities: u32,
 }
 
+/// Registry name of a singleton global, so its removal can be matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Singleton {
+    Seat,
+    WlrToplevels,
+    ExtToplevels,
+    Workspaces,
+    Idle,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Globals {
+    seat: Option<u32>,
+    wlr_toplevels: Option<u32>,
+    ext_toplevels: Option<u32>,
+    workspaces: Option<u32>,
+    idle: Option<u32>,
+}
+
+impl Globals {
+    /// Clears and reports the singleton bound to `name`, if any.
+    fn remove(&mut self, name: u32) -> Option<Singleton> {
+        if self.seat == Some(name) {
+            self.seat = None;
+            return Some(Singleton::Seat);
+        }
+        if self.wlr_toplevels == Some(name) {
+            self.wlr_toplevels = None;
+            return Some(Singleton::WlrToplevels);
+        }
+        if self.ext_toplevels == Some(name) {
+            self.ext_toplevels = None;
+            return Some(Singleton::ExtToplevels);
+        }
+        if self.workspaces == Some(name) {
+            self.workspaces = None;
+            return Some(Singleton::Workspaces);
+        }
+        if self.idle == Some(name) {
+            self.idle = None;
+            return Some(Singleton::Idle);
+        }
+        None
+    }
+}
+
 struct Wayland {
     connection: Connection,
     _registry: WlRegistry,
     requests: Arc<Mutex<Requests>>,
+    globals: Globals,
     outputs: BTreeMap<u32, Output>,
     output_ids: HashMap<wayland_client::backend::ObjectId, u32>,
     wlr_manager: Option<ZwlrForeignToplevelManagerV1>,
@@ -390,6 +464,7 @@ impl Wayland {
             connection,
             _registry: registry,
             requests,
+            globals: Globals::default(),
             outputs: BTreeMap::new(),
             output_ids: HashMap::new(),
             wlr_manager: None,
@@ -433,6 +508,9 @@ impl Wayland {
             }
             "wl_seat" if self.seat.is_none() => {
                 self.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(7), qh, ()));
+                self.globals.seat = Some(name);
+                // A (re)bound seat needs the idle notification re-armed.
+                self.idle_timeout = None;
                 self.dirty = true;
             }
             "zwlr_foreign_toplevel_manager_v1" if self.wlr_manager.is_none() => {
@@ -442,25 +520,41 @@ impl Wayland {
                     qh,
                     (),
                 ));
+                self.globals.wlr_toplevels = Some(name);
                 self.dirty = true;
             }
             "ext_foreign_toplevel_list_v1" if self.ext_list.is_none() => {
                 self.ext_list =
                     Some(registry.bind::<ExtForeignToplevelListV1, _, _>(name, 1, qh, ()));
+                self.globals.ext_toplevels = Some(name);
                 self.dirty = true;
             }
             "ext_workspace_manager_v1" if self.workspace_manager.is_none() => {
                 self.workspace_manager =
                     Some(registry.bind::<ExtWorkspaceManagerV1, _, _>(name, 1, qh, ()));
+                self.globals.workspaces = Some(name);
                 self.dirty = true;
             }
             "ext_idle_notifier_v1" if self.idle_notifier.is_none() => {
                 self.idle_notifier =
                     Some(registry.bind::<ExtIdleNotifierV1, _, _>(name, 1, qh, ()));
+                self.globals.idle = Some(name);
+                // A (re)bound notifier needs the idle notification re-armed.
+                self.idle_timeout = None;
                 self.dirty = true;
             }
             _ => {}
         }
+    }
+
+    fn clear_idle(&mut self) {
+        // The removed global may already own the notification server-side;
+        // dropping the proxy avoids a request to a dead object. This path is
+        // only used for registry removal, not for timeout changes.
+        self.idle_notification = None;
+        // Force a re-arm once the seat or notifier comes back.
+        self.idle_timeout = None;
+        self.idle = None;
     }
 
     fn remove_global(&mut self, name: u32) {
@@ -474,6 +568,31 @@ impl Wayland {
             }
             self.dirty = true;
         }
+        match self.globals.remove(name) {
+            Some(Singleton::Seat) => {
+                self.seat = None;
+                self.clear_idle();
+            }
+            Some(Singleton::WlrToplevels) => {
+                self.wlr_manager = None;
+                self.wlr_toplevels.clear();
+            }
+            Some(Singleton::ExtToplevels) => {
+                self.ext_list = None;
+                self.ext_toplevels.clear();
+            }
+            Some(Singleton::Workspaces) => {
+                self.workspace_manager = None;
+                self.workspaces.clear();
+                self.groups.clear();
+            }
+            Some(Singleton::Idle) => {
+                self.idle_notifier = None;
+                self.clear_idle();
+            }
+            None => return,
+        }
+        self.dirty = true;
     }
 
     fn output_name(&self, id: &wayland_client::backend::ObjectId) -> String {
@@ -504,6 +623,7 @@ impl Wayland {
 
     fn sync_requests(&mut self, qh: &QueueHandle<Self>) {
         let mut requests = self.requests.lock().unwrap();
+        requests.queue = Some(qh.clone());
         requests.connection = Some(self.connection.clone());
         requests.seat = self.seat.clone();
         requests.workspace_manager = self.workspace_manager.clone();
@@ -767,6 +887,7 @@ impl Dispatch<ExtIdleNotificationV1, ()> for Wayland {
 }
 
 delegate_noop!(Wayland: ExtIdleNotifierV1);
+delegate_noop!(Wayland: WlCallback);
 
 impl Dispatch<WlRegistry, ()> for Wayland {
     fn event(
@@ -858,6 +979,7 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Wayland {
             }
             zwlr_foreign_toplevel_manager_v1::Event::Finished => {
                 state.wlr_manager = None;
+                state.globals.wlr_toplevels = None;
                 state.wlr_toplevels.clear();
                 state.dirty = true;
             }
@@ -931,6 +1053,7 @@ impl Dispatch<ExtForeignToplevelListV1, ()> for Wayland {
             }
             ext_foreign_toplevel_list_v1::Event::Finished => {
                 state.ext_list = None;
+                state.globals.ext_toplevels = None;
                 state.ext_toplevels.clear();
                 state.dirty = true;
             }
@@ -1009,6 +1132,7 @@ impl Dispatch<ExtWorkspaceManagerV1, ()> for Wayland {
             ext_workspace_manager_v1::Event::Done => state.dirty = true,
             ext_workspace_manager_v1::Event::Finished => {
                 state.workspace_manager = None;
+                state.globals.workspaces = None;
                 state.workspaces.clear();
                 state.groups.clear();
                 state.dirty = true;
@@ -1186,5 +1310,36 @@ mod tests {
         assert_eq!(validate_idle_seconds(86_400), Ok(Some(86_400)));
         assert!(validate_idle_seconds(86_401).is_err());
         assert!(validate_idle_seconds(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn removing_a_global_clears_only_its_singleton() {
+        let mut globals = Globals {
+            seat: Some(1),
+            wlr_toplevels: Some(2),
+            ext_toplevels: Some(3),
+            workspaces: Some(4),
+            idle: Some(5),
+        };
+        assert_eq!(globals.remove(3), Some(Singleton::ExtToplevels));
+        assert_eq!(globals.ext_toplevels, None);
+        assert_eq!(globals.seat, Some(1));
+        assert_eq!(globals.remove(3), None);
+        assert_eq!(globals.remove(1), Some(Singleton::Seat));
+        assert_eq!(globals.wlr_toplevels, Some(2));
+        assert_eq!(globals.remove(4), Some(Singleton::Workspaces));
+        assert_eq!(globals.remove(5), Some(Singleton::Idle));
+        assert_eq!(globals.remove(2), Some(Singleton::WlrToplevels));
+        assert_eq!(globals, Globals::default());
+    }
+
+    #[test]
+    fn storing_idle_timeout_requests_a_wake_only_on_change() {
+        let mut requests = Requests::default();
+        assert!(requests.store_idle_timeout(Some(60)));
+        assert_eq!(requests.idle_timeout, Some(60));
+        assert!(!requests.store_idle_timeout(Some(60)));
+        assert!(requests.store_idle_timeout(None));
+        assert_eq!(requests.idle_timeout, None);
     }
 }
