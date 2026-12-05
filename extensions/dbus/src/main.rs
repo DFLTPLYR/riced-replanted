@@ -171,15 +171,31 @@ fn lookup_tray(model: &Arc<Mutex<Model>>, id: &str) -> Result<(Connection, TrayI
     Ok((connection, item))
 }
 
+/// True when no open or close happened since the request captured `generation`,
+/// and, when given, the same menu id still owns the slot.
+fn menu_is_current(model: &Model, generation: u64, id: Option<&str>) -> bool {
+    model.tray_menu_generation == generation
+        && id.is_none_or(|id| model.tray_menu.as_ref().is_some_and(|menu| menu.id == id))
+}
+
 fn open_tray_menu(model: &Arc<Mutex<Model>>, args: &Value) -> Result<Value, String> {
     let id = args
         .get(0)
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| "missing tray item id".to_owned())?;
+    let generation = {
+        let mut model = model.lock().unwrap();
+        model.tray_menu_generation = model.tray_menu_generation.wrapping_add(1);
+        model.tray_menu_generation
+    };
     let (connection, item) = lookup_tray(model, id)?;
     let (revision, items, ids) = fetch_menu(&connection, &item, true)?;
     let mut model = model.lock().unwrap();
+    // A close or a newer open during the fetch wins.
+    if !menu_is_current(&model, generation, None) {
+        return Ok(Value::Null);
+    }
     model.tray_menu = Some(TrayMenu {
         id: id.to_owned(),
         revision,
@@ -193,6 +209,7 @@ fn open_tray_menu(model: &Arc<Mutex<Model>>, args: &Value) -> Result<Value, Stri
 
 fn close_tray_menu(model: &Arc<Mutex<Model>>) -> Result<Value, String> {
     let mut model = model.lock().unwrap();
+    model.tray_menu_generation = model.tray_menu_generation.wrapping_add(1);
     if model.tray_menu.take().is_some() {
         model.dirty = true;
     }
@@ -357,12 +374,12 @@ fn parse_layout(
 }
 
 fn refresh_tray_menu(connection: &Connection, model: &Arc<Mutex<Model>>) {
-    let active = {
+    let (id, generation) = {
         let model = model.lock().unwrap();
-        model.tray_menu.as_ref().map(|menu| menu.id.clone())
-    };
-    let Some(id) = active else {
-        return;
+        let Some(menu) = &model.tray_menu else {
+            return;
+        };
+        (menu.id.clone(), model.tray_menu_generation)
     };
     let item = {
         let model = model.lock().unwrap();
@@ -370,7 +387,7 @@ fn refresh_tray_menu(connection: &Connection, model: &Arc<Mutex<Model>>) {
     };
     let Some(item) = item else {
         let mut model = model.lock().unwrap();
-        if model.tray_menu.as_ref().is_some_and(|menu| menu.id == id) {
+        if menu_is_current(&model, generation, Some(&id)) {
             model.tray_menu = None;
             model.dirty = true;
         }
@@ -379,6 +396,9 @@ fn refresh_tray_menu(connection: &Connection, model: &Arc<Mutex<Model>>) {
     match fetch_menu(connection, &item, false) {
         Ok((revision, items, ids)) => {
             let mut model = model.lock().unwrap();
+            if !menu_is_current(&model, generation, Some(&id)) {
+                return;
+            }
             let changed = model.tray_menu.as_ref().is_none_or(|menu| {
                 menu.revision != revision || menu.items != items || menu.error.is_some()
             });
@@ -395,7 +415,8 @@ fn refresh_tray_menu(connection: &Connection, model: &Arc<Mutex<Model>>) {
         }
         Err(error) => {
             let mut model = model.lock().unwrap();
-            if let Some(menu) = &mut model.tray_menu
+            if model.tray_menu_generation == generation
+                && let Some(menu) = &mut model.tray_menu
                 && menu.id == id
                 && menu.error.as_deref() != Some(error.as_str())
             {
@@ -737,6 +758,8 @@ struct Model {
     // so a watcher re-insert of a dead item does not reset the count.
     tray_failures: BTreeMap<String, u8>,
     tray_menu: Option<TrayMenu>,
+    // Bumped on every open/close so a fetch started earlier cannot install.
+    tray_menu_generation: u64,
     notifications: BTreeMap<u32, Notification>,
     next_notification: u32,
     own_watcher: bool,
@@ -846,13 +869,18 @@ fn serve(
         let connection = &connection;
         let mut last_roles = Instant::now();
         // Remote tray clients can time out without delaying notification delivery.
+        // Order matters: a slow tray item must not hold up the watcher or the open
+        // menu, so the menu and watcher refresh first.
         scope.spawn(move || {
+            let mut cycle = 0u64;
             loop {
-                if !own_watcher {
+                let external = !model.lock().unwrap().own_watcher;
+                if external {
                     let _ = sync_external_watcher(connection, model);
                 }
-                refresh_tray(connection, model);
                 refresh_tray_menu(connection, model);
+                refresh_tray(connection, model, cycle);
+                cycle = cycle.wrapping_add(1);
                 if stopped.recv_timeout(Duration::from_millis(500))
                     != Err(mpsc::RecvTimeoutError::Timeout)
                 {
@@ -1032,6 +1060,14 @@ fn sync_external_watcher(
 ) -> Result<(), Box<dyn Error>> {
     let proxy = Proxy::new(connection, WATCHER, WATCHER_PATH, WATCHER_IFACE)?;
     let services: Vec<String> = proxy.get_property("RegisteredStatusNotifierItems")?;
+    let next = external_tray_items(services);
+    let mut model = model.lock().unwrap();
+    install_external_tray(&mut model, next);
+    Ok(())
+}
+
+/// Bounded at `MAX_TRAY_ITEMS` so one watcher cannot blow up the tray map.
+fn external_tray_items(services: impl IntoIterator<Item = String>) -> BTreeMap<String, TrayItem> {
     let mut next = BTreeMap::new();
     for service in services {
         let (bus, path) = parse_registration(&service, None);
@@ -1039,6 +1075,9 @@ fn sync_external_watcher(
             continue;
         }
         let key = format!("{bus}{path}");
+        if next.len() >= MAX_TRAY_ITEMS && !next.contains_key(&key) {
+            continue;
+        }
         next.insert(
             key,
             TrayItem {
@@ -1048,10 +1087,14 @@ fn sync_external_watcher(
             },
         );
     }
-    let mut model = model.lock().unwrap();
+    next
+}
+
+fn install_external_tray(model: &mut Model, next: BTreeMap<String, TrayItem>) {
     let same =
         model.tray.len() == next.len() && next.keys().all(|key| model.tray.contains_key(key));
     if !same {
+        // Retaining against the bounded set keeps the old map bounded too.
         model.tray.retain(|key, _| next.contains_key(key));
         for (key, item) in next {
             model.tray.entry(key).or_insert(item);
@@ -1062,15 +1105,24 @@ fn sync_external_watcher(
     // forever; the count only matters while the item is registered.
     let keys = model.tray.keys().cloned().collect::<HashSet<_>>();
     model.tray_failures.retain(|key, _| keys.contains(key));
-    Ok(())
 }
 
-fn refresh_tray(connection: &Connection, model: &Arc<Mutex<Model>>) {
+/// Failing items are polled every other cycle: still enough attempts to reach
+/// the existing removal threshold, but half the stall from a dead item.
+fn should_retry(failures: u8, cycle: u64) -> bool {
+    failures == 0 || cycle.is_multiple_of(2)
+}
+
+fn refresh_tray(connection: &Connection, model: &Arc<Mutex<Model>>, cycle: u64) {
     let items = {
         let model = model.lock().unwrap();
         model
             .tray
             .iter()
+            .filter(|(key, _)| {
+                let failures = model.tray_failures.get(*key).copied().unwrap_or(0);
+                should_retry(failures, cycle)
+            })
             .map(|(key, item)| (key.clone(), item.clone()))
             .collect::<Vec<_>>()
     };
@@ -1594,6 +1646,72 @@ mod tests {
             ":1.0/StatusNotifierItem".into(),
             TrayItem::default()
         ));
+    }
+
+    #[test]
+    fn external_tray_sync_is_capped() {
+        let services = (0..MAX_TRAY_ITEMS * 2)
+            .map(|index| format!(":1.{index}/StatusNotifierItem"))
+            .collect::<Vec<_>>();
+        let next = external_tray_items(services);
+        assert_eq!(next.len(), MAX_TRAY_ITEMS);
+
+        // An old map larger than the cap is replaced, not merged past it.
+        let mut model = Model::default();
+        for index in 0..MAX_TRAY_ITEMS + 10 {
+            model
+                .tray
+                .insert(format!("old{index}"), TrayItem::default());
+        }
+        install_external_tray(&mut model, next);
+        assert_eq!(model.tray.len(), MAX_TRAY_ITEMS);
+        assert!(!model.tray.contains_key("old0"));
+    }
+
+    fn menu(id: &str) -> TrayMenu {
+        TrayMenu {
+            id: id.to_owned(),
+            revision: 1,
+            items: Value::Array(Vec::new()),
+            ids: HashSet::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn stale_menu_fetches_do_not_install() {
+        let mut model = Model {
+            tray_menu: Some(menu("item-a")),
+            ..Model::default()
+        };
+        // Two overlapping opens: the older generation loses.
+        let older = model.tray_menu_generation;
+        model.tray_menu_generation += 1;
+        let newer = model.tray_menu_generation;
+        assert!(!menu_is_current(&model, older, None));
+        assert!(menu_is_current(&model, newer, None));
+
+        // A close during a fetch bumps the generation and clears the menu.
+        model.tray_menu_generation += 1;
+        model.tray_menu = None;
+        assert!(!menu_is_current(&model, newer, None));
+
+        // A different menu opening makes the old id stale.
+        model.tray_menu = Some(menu("item-b"));
+        let generation = model.tray_menu_generation;
+        assert!(!menu_is_current(&model, generation, Some("item-a")));
+        assert!(menu_is_current(&model, generation, Some("item-b")));
+    }
+
+    #[test]
+    fn failing_tray_items_are_retried_every_other_cycle() {
+        assert!(should_retry(0, 0));
+        assert!(should_retry(0, 1));
+        assert!(should_retry(1, 0));
+        assert!(!should_retry(1, 1));
+        assert!(!should_retry(2, 7));
+        // Still attempted often enough to reach the removal threshold.
+        assert!(should_retry(2, 8));
     }
 
     #[test]
