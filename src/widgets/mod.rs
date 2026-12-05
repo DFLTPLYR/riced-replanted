@@ -70,6 +70,13 @@ fn length(value: Value) -> mlua::Result<Length> {
                 Value::Integer(n) if (1..=u16::MAX as i64).contains(&n) => {
                     Ok(Length::FillPortion(n as u16))
                 }
+                Value::Number(n)
+                    if n.is_finite()
+                        && n.fract() == 0.0
+                        && (1.0..=u16::MAX as f64).contains(&n) =>
+                {
+                    Ok(Length::FillPortion(n as u16))
+                }
                 _ => Err(mlua::Error::runtime(
                     "fill portion must be an integer from 1 to 65535",
                 )),
@@ -1060,6 +1067,9 @@ mod tests {
                 .unwrap();
             assert_eq!(length(value).unwrap(), Length::FillPortion(portion));
         }
+        // A whole float from Lua arithmetic is still a valid portion.
+        let value = lua.load("{fill_portion=2.0}").eval().unwrap();
+        assert_eq!(length(value).unwrap(), Length::FillPortion(2));
     }
 
     #[test]

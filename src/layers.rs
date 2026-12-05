@@ -502,6 +502,9 @@ fn window_dimension(value: Value, name: &str, default: u32) -> mlua::Result<u32>
     match value {
         Value::Nil => Ok(default),
         Value::Integer(n) if (1..=32768).contains(&n) => Ok(n as u32),
+        Value::Number(n) if n.is_finite() && n.fract() == 0.0 && (1.0..=32768.0).contains(&n) => {
+            Ok(n as u32)
+        }
         _ => Err(mlua::Error::runtime(format!(
             "window {name} must be an integer in 1..32768"
         ))),
@@ -545,6 +548,11 @@ fn extent(value: Value) -> mlua::Result<Extent> {
     match value {
         Value::String(s) if s.to_str()? == "fill" => Ok(Extent::Fill),
         Value::Integer(n) if n > 0 && n <= i32::MAX as i64 => Ok(Extent::px(n as u32)),
+        Value::Number(n)
+            if n.is_finite() && n.fract() == 0.0 && n > 0.0 && n <= i32::MAX as f64 =>
+        {
+            Ok(Extent::px(n as u32))
+        }
         _ => Err(mlua::Error::runtime(
             "layer size must be 'fill' or positive integer pixels (at most 2147483647)",
         )),
@@ -1110,6 +1118,9 @@ mod tests {
                 client_side_decorations: false,
             }
         );
+        // Lua division produces a float, but whole floats are still integers.
+        let divided: Table = lua.load("{width=1920/2, height=1080/2}").eval().unwrap();
+        assert_eq!(window(divided).unwrap().size.to_set(), (960, 540));
 
         for source in [
             "{width=0}",
@@ -1145,6 +1156,10 @@ mod tests {
     #[test]
     fn rejects_invalid_settings_before_sending_wayland_requests() {
         let lua = Lua::new();
+        assert_eq!(
+            extent(lua.load("64/2").eval().unwrap()).unwrap(),
+            Extent::px(32)
+        );
         for source in [
             "{typo=true}",
             "{size={width=0,height=20}}",
