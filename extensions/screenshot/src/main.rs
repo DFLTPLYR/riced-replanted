@@ -8,7 +8,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Cursor},
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
     os::unix::io::AsFd,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -24,6 +24,7 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     protocol::{
         wl_buffer,
+        wl_callback::{self, WlCallback},
         wl_output::{self, WlOutput},
         wl_registry::{self, WlRegistry},
         wl_shm::{self, WlShm},
@@ -71,7 +72,7 @@ fn main() -> io::Result<()> {
         })
         .serve(move |context| {
             let shared = Arc::new(Shared {
-                context,
+                context: Some(context),
                 store: Mutex::new(Store {
                     connected: false,
                     capturing: false,
@@ -105,18 +106,24 @@ struct Store {
 }
 
 struct Shared {
-    context: riced_extension_sdk::Context,
+    // None only in tests, which have no host to publish to.
+    context: Option<riced_extension_sdk::Context>,
     store: Mutex<Store>,
 }
 
 /// Publishes the whole snapshot; capture threads are the only writers.
 fn publish(shared: &Shared) {
-    let store = shared.store.lock().unwrap();
-    shared.context.publish(json!({
-        "connected": store.connected,
-        "capturing": store.capturing,
-        "last": store.last,
-    }));
+    let snapshot = {
+        let store = shared.store.lock().unwrap();
+        json!({
+            "connected": store.connected,
+            "capturing": store.capturing,
+            "last": store.last.clone(),
+        })
+    };
+    if let Some(context) = &shared.context {
+        context.publish(snapshot);
+    }
 }
 
 /// Binds the screencopy manager once so `connected` reports support before the
@@ -130,8 +137,9 @@ fn probe(shared: &Shared) {
                 _registry: Some(connection.display().get_registry(&qh, ())),
                 ..Default::default()
             };
-            match queue.roundtrip(&mut state) {
-                Ok(_) => state.manager.is_some(),
+            let deadline = Instant::now() + WAIT;
+            match sync_until(&connection, &mut queue, &mut state, &qh, deadline) {
+                Ok(()) => state.manager.is_some(),
                 Err(error) => {
                     log::debug!(target: "screenshot.probe", "registry roundtrip failed: {error}");
                     false
@@ -300,14 +308,16 @@ fn capture(shared: &Arc<Shared>, target: Target, path: PathBuf) -> Result<Value,
 fn shoot(shared: &Shared, target: &Target, path: &Path) -> Result<Value, String> {
     let connection = Connection::connect_to_env()
         .map_err(|error| format!("cannot connect to the Wayland display: {error}"))?;
+    // One deadline covers the whole capture, so slow setup cannot leave the
+    // frame wait with a fresh 30s every time.
+    let deadline = Instant::now() + WAIT;
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
     let mut state = Shot {
         _registry: Some(connection.display().get_registry(&qh, ())),
         ..Default::default()
     };
-    queue
-        .roundtrip(&mut state)
+    sync_until(&connection, &mut queue, &mut state, &qh, deadline)
         .map_err(|error| format!("wayland registry roundtrip failed: {error}"))?;
     // xdg-output gives each output's layout position and size, which maps a
     // global region onto one output.
@@ -315,8 +325,7 @@ fn shoot(shared: &Shared, target: &Target, path: &Path) -> Result<Value, String>
         for output in &mut state.outputs {
             output._xdg = Some(manager.get_xdg_output(&output.output, &qh, output.global));
         }
-        queue
-            .roundtrip(&mut state)
+        sync_until(&connection, &mut queue, &mut state, &qh, deadline)
             .map_err(|error| format!("wayland output layout roundtrip failed: {error}"))?;
     }
     log::debug!(
@@ -363,8 +372,7 @@ fn shoot(shared: &Shared, target: &Target, path: &Path) -> Result<Value, String>
         }
         None => manager.capture_output(0, &output, &qh, ()),
     };
-    queue
-        .roundtrip(&mut state)
+    sync_until(&connection, &mut queue, &mut state, &qh, deadline)
         .map_err(|error| format!("capture setup failed: {error}"))?;
     if let Some(error) = state.error.take() {
         return Err(error);
@@ -380,8 +388,9 @@ fn shoot(shared: &Shared, target: &Target, path: &Path) -> Result<Value, String>
             connection
                 .flush()
                 .map_err(|error| format!("cannot send the copy request: {error}"))?;
-            let deadline = Instant::now() + WAIT;
-            dispatch_until(&mut queue, &mut state, deadline)?;
+            dispatch_until(&mut queue, &mut state, deadline, |state| {
+                state.result.is_some()
+            })?;
             match state.result.take() {
                 Some(result) => result?,
                 None => return Err("compositor sent no frame before the timeout".into()),
@@ -391,12 +400,30 @@ fn shoot(shared: &Shared, target: &Target, path: &Path) -> Result<Value, String>
     entry(&pixels, &name, path)
 }
 
-/// Waits for the frame with a deadline, so a compositor that never answers
-/// cannot wedge the capture worker (and with it every later capture).
+/// A deadline-bounded replacement for `EventQueue::roundtrip`: request a sync
+/// callback and wait for it, so a stalled compositor cannot block the queue.
+fn sync_until(
+    connection: &Connection,
+    queue: &mut wayland_client::EventQueue<Shot>,
+    state: &mut Shot,
+    qh: &QueueHandle<Shot>,
+    deadline: Instant,
+) -> Result<(), String> {
+    state.sync_done = false;
+    connection.display().sync(qh, ());
+    connection
+        .flush()
+        .map_err(|error| format!("cannot flush the Wayland connection: {error}"))?;
+    dispatch_until(queue, state, deadline, |state| state.sync_done)
+}
+
+/// Pumps the queue until `done` is true, with a deadline, so a compositor that
+/// never answers cannot wedge the capture worker (and with it every later one).
 fn dispatch_until(
     queue: &mut wayland_client::EventQueue<Shot>,
     state: &mut Shot,
     deadline: Instant,
+    done: impl Fn(&Shot) -> bool,
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd;
 
@@ -441,7 +468,7 @@ fn dispatch_until(
         queue
             .dispatch_pending(state)
             .map_err(|error| format!("wayland dispatch failed: {error}"))?;
-        if state.result.is_some() {
+        if done(state) {
             return Ok(());
         }
     }
@@ -498,6 +525,7 @@ fn entry(pixels: &Pixels, output: &str, path: &Path) -> Result<Value, String> {
     let bytes = encode_png(pixels)?;
     write_atomic_bytes(path, &bytes)
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    restrict(path)?;
     log::info!(
         target: "screenshot.capture",
         "saved {} ({}x{}, {} bytes) from {output}",
@@ -512,6 +540,15 @@ fn entry(pixels: &Pixels, output: &str, path: &Path) -> Result<Value, String> {
         "bytes": bytes.len(),
         "at": now(),
     }))
+}
+
+/// A screenshot can hold anything on screen, so the destination is forced to
+/// owner-only; the shared writer preserves an existing mode for its callers.
+fn restrict(path: &Path) -> Result<(), String> {
+    let resolved = fs::canonicalize(path)
+        .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
+    fs::set_permissions(&resolved, fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("cannot restrict {}: {error}", resolved.display()))
 }
 
 fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, String> {
@@ -626,6 +663,8 @@ struct Shot {
     file: Option<File>,
     error: Option<String>,
     result: Option<Result<Pixels, String>>,
+    // Set by the `wl_display.sync` callback that bounds each roundtrip.
+    sync_done: bool,
 }
 
 impl Shot {
@@ -687,6 +726,35 @@ fn to_rgba(
     Ok(rgba)
 }
 
+/// Largest shm frame we will allocate, independent of the i32 API limit.
+const MAX_FRAME_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Validates compositor-supplied geometry before anything is allocated and
+/// returns the shm size in bytes. The compositor is untrusted, so every value
+/// must fit a positive `i32` and the allocation must stay bounded.
+fn validate_frame(width: u32, height: u32, stride: u32) -> Result<u64, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("compositor sent an empty frame {width}x{height}"));
+    }
+    for (what, value) in [("width", width), ("height", height), ("stride", stride)] {
+        if i32::try_from(value).is_err() {
+            return Err(format!("frame {what} {value} does not fit a positive i32"));
+        }
+    }
+    if u64::from(stride) < u64::from(width) * 4 {
+        return Err(format!(
+            "frame stride {stride} is smaller than one row of {width} pixels"
+        ));
+    }
+    let bytes = u64::from(stride) * u64::from(height);
+    if bytes > MAX_FRAME_BYTES || bytes > i32::MAX as u64 {
+        return Err(format!(
+            "frame {width}x{height} with stride {stride} is too large"
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Creates the shm pool and buffer sized to the frame's `buffer` event.
 fn attach(
     state: &mut Shot,
@@ -702,12 +770,9 @@ fn attach(
         WEnum::Value(other) => return Err(format!("unsupported shm pixel format {other:?}")),
         WEnum::Unknown(code) => return Err(format!("unsupported shm pixel format {code}")),
     };
-    let size = stride
-        .checked_mul(height)
-        .and_then(|bytes| i32::try_from(bytes).ok())
-        .ok_or_else(|| format!("frame {width}x{height} is too large"))?;
-    let file = shm_file(size as u64)?;
-    let pool = shm.create_pool(file.as_fd(), size, qh, ());
+    let size = validate_frame(width, height, stride)?;
+    let file = shm_file(size)?;
+    let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
     let buffer = pool.create_buffer(
         0,
         width as i32,
@@ -823,6 +888,21 @@ impl Dispatch<ZxdgOutputV1, u32> for Shot {
                 output.size = Some((width, height));
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCallback, ()> for Shot {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.sync_done = true;
         }
     }
 }
@@ -1049,17 +1129,103 @@ mod tests {
 
     #[test]
     fn a_running_worker_blocks_the_next_capture() {
-        let store = Mutex::new(Store {
-            connected: false,
-            capturing: false,
-            serial: 0,
-            inflight: 0,
-            last: Value::Null,
+        let shared = Arc::new(Shared {
+            context: None,
+            store: Mutex::new(Store {
+                connected: false,
+                capturing: true,
+                serial: 1,
+                inflight: 1,
+                last: Value::Null,
+            }),
         });
-        // A worker whose wait timed out keeps the capture flag set.
-        store.lock().unwrap().inflight = 1;
-        assert!(store.lock().unwrap().inflight > 0);
-        store.lock().unwrap().inflight = 0;
-        assert_eq!(store.lock().unwrap().inflight, 0);
+        // The store flag is not enough on its own: capture must refuse to start
+        // a second worker while the first still owns cleanup.
+        assert_eq!(
+            capture(
+                &shared,
+                Target::Output(None),
+                PathBuf::from("/tmp/riced-screenshot-nothing.png"),
+            ),
+            Err("a capture is already in progress".into())
+        );
+        let store = shared.store.lock().unwrap();
+        assert_eq!(store.inflight, 1);
+        assert!(store.capturing);
+    }
+
+    #[test]
+    fn validate_frame_rejects_unsafe_geometry() {
+        // A normal frame is accepted and sized exactly.
+        assert_eq!(validate_frame(1920, 1080, 1920 * 4), Ok(1920 * 1080 * 4));
+        // Padding after each row is allowed, but a short stride is not.
+        assert_eq!(validate_frame(2, 2, 16), Ok(32));
+        assert!(validate_frame(2, 2, 7).is_err());
+        // Zero dimensions cannot allocate anything.
+        assert!(validate_frame(0, 1, 4).is_err());
+        assert!(validate_frame(1, 0, 4).is_err());
+        // Anything that does not fit a positive i32 is rejected.
+        assert!(validate_frame(u32::MAX, 1, u32::MAX).is_err());
+        assert!(validate_frame(1, u32::MAX, 4).is_err());
+        assert!(validate_frame(1, 1, u32::MAX).is_err());
+        // Exactly the 256 MiB cap passes; one row more does not.
+        assert_eq!(validate_frame(2048, 32768, 8192), Ok(256 * 1024 * 1024));
+        assert!(validate_frame(2048, 32768, 8192 + 4).is_err());
+    }
+
+    #[test]
+    fn to_rgba_rejects_truncated_buffers() {
+        // 2x2 at a 16-byte stride needs 32 bytes.
+        let frame = vec![0u8; 32];
+        assert!(to_rgba(&frame, 16, 2, 2, true, false).is_ok());
+        assert_eq!(
+            to_rgba(&frame[..31], 16, 2, 2, true, false),
+            Err("frame buffer is truncated".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_forces_owner_only_mode_and_follows_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("riced-screenshot-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pixels = Pixels {
+            rgba: vec![1, 2, 3, 255],
+            width: 1,
+            height: 1,
+        };
+
+        // Overwriting a world-readable file still leaves it owner-only.
+        let existing = dir.join("existing.png");
+        fs::write(&existing, b"old").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        entry(&pixels, "DP-1", &existing).unwrap();
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // A symlink stays a symlink and its target gets the file and mode.
+        let target = dir.join("target.png");
+        fs::write(&target, b"old").unwrap();
+        let link = dir.join("link.png");
+        symlink(&target, &link).unwrap();
+        entry(&pixels, "DP-1", &link).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(&fs::read(&target).unwrap()[..4], &[0x89, b'P', b'N', b'G']);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
