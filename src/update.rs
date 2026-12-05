@@ -36,6 +36,7 @@ pub struct Popup {
     pub size: PixelSize,
     pub position: (i32, i32),
     pub anchor: Option<(i32, i32, PixelSize)>,
+    pub anchor_id: Option<String>,
     pub anchor_edge: iced_exwlshell::reexport::PopupAnchor,
     pub gravity: iced_exwlshell::reexport::PopupGravity,
     pub constraint_adjustment: iced_exwlshell::reexport::PopupConstraintAdjustment,
@@ -178,10 +179,22 @@ pub fn reconcile_popups(
 ) -> Vec<ExWlShellCustomActionWithId> {
     let mut actions = Vec::new();
     let mut used = Vec::new();
-    for popup in next.iter_mut() {
+    let next_ids = next
+        .iter()
+        .map(|popup| popup.id.clone())
+        .collect::<Vec<_>>();
+    for (index, popup) in next.iter_mut().enumerate() {
         // prepare_layers rejects popups whose parent is not a declared layer,
         // so every popup's parent is present in `parents`.
-        let Some(old) = previous.iter().find(|old| old.id == popup.id) else {
+        let available = |old: &&Popup| !next_ids.contains(&old.id) && !used.contains(&old.window);
+        let positional = popup.id.starts_with('#');
+        let old = previous.iter().find(|old| old.id == popup.id).or_else(|| {
+            positional
+                .then(|| previous.get(index))
+                .flatten()
+                .filter(|old| old.id.starts_with('#') && available(old))
+        });
+        let Some(old) = old else {
             let parent = parents[&popup.parent];
             popup.parent_window = Some(parent);
             actions.push(open_popup(popup, parent));
@@ -207,6 +220,7 @@ pub fn reconcile_popups(
         if old.size != popup.size
             || old.position != popup.position
             || old.anchor != popup.anchor
+            || old.anchor_id != popup.anchor_id
             || old.anchor_edge != popup.anchor_edge
             || old.gravity != popup.gravity
             || old.constraint_adjustment != popup.constraint_adjustment
@@ -423,6 +437,7 @@ mod tests {
             size: PixelSize::px(200, 120),
             position: (4, 32),
             anchor: None,
+            anchor_id: None,
             anchor_edge: iced_exwlshell::reexport::PopupAnchor::BottomLeft,
             gravity: iced_exwlshell::reexport::PopupGravity::BottomRight,
             constraint_adjustment: iced_exwlshell::reexport::PopupConstraintAdjustment::FlipX
@@ -512,6 +527,30 @@ mod tests {
         assert!(reconcile_popups(std::slice::from_ref(&old), &mut next, &parents).is_empty());
         assert_eq!(next[0].window, old.window);
         assert!(next[0].closed);
+    }
+
+    #[test]
+    fn an_idless_popup_keeps_its_window_when_the_surface_list_shifts() {
+        let parents = parents();
+        let mut old = popup("#3", "bar");
+        old.closed = true;
+        // A conditional surface before the popup changed its position id.
+        let mut next = vec![popup("#2", "bar")];
+        let actions = reconcile_popups(std::slice::from_ref(&old), &mut next, &parents);
+        assert!(actions.is_empty());
+        assert_eq!(next[0].window, old.window);
+        assert!(next[0].closed);
+    }
+
+    #[test]
+    fn an_explicit_popup_does_not_inherit_an_idless_closed_popup() {
+        let parents = parents();
+        let mut old = popup("#1", "bar");
+        old.closed = true;
+        let mut next = vec![popup("menu", "bar")];
+        let actions = reconcile_popups(&[old], &mut next, &parents);
+        assert!(matches!(actions[0].1, Action::NewPopUp { .. }));
+        assert!(!next[0].closed);
     }
 
     #[test]

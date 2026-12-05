@@ -77,6 +77,11 @@ pub fn hoist_popups(lua: &Lua, node: Table) -> mlua::Result<Table> {
     let mut hoisted = false;
     for surface in surfaces {
         let kind = surface.get::<Option<String>>("kind")?;
+        // A hidden top-level popup is dropped by `nodes`, so it must not
+        // consume a position and shift an id-less layer's parent id.
+        if kind.as_deref() == Some("popup") && !surface_visible(&surface)? {
+            continue;
+        }
         if matches!(kind.as_deref(), Some("layer" | "window")) {
             let parent = surface
                 .get::<Option<Table>>("settings")?
@@ -105,6 +110,23 @@ pub fn hoist_popups(lua: &Lua, node: Table) -> mlua::Result<Table> {
         }
     }
     if hoisted { Ok(output) } else { Ok(node) }
+}
+
+/// Pulls popups nested in one surface's content out of the tree. Used after
+/// component expansion, where `hoist_popups` cannot see them.
+pub(crate) fn extract_from(
+    lua: &Lua,
+    node: Table,
+    parent: &str,
+) -> mlua::Result<(Table, Vec<Table>)> {
+    let mut popups = Vec::new();
+    let value = extract(lua, Value::Table(node), Some(parent), &mut popups)?;
+    match value {
+        Value::Table(node) => Ok((node, popups)),
+        _ => Err(mlua::Error::runtime(
+            "surface content must be an iced element",
+        )),
+    }
 }
 
 fn flatten(node: Table, surfaces: &mut Vec<Table>) -> mlua::Result<()> {
@@ -232,6 +254,8 @@ pub struct PopupSettings {
     pub size: PixelSize,
     pub position: (i32, i32),
     pub anchor: Option<(i32, i32, PixelSize)>,
+    /// Widget id when the anchor is measured on the parent surface.
+    pub anchor_id: Option<String>,
     pub anchor_edge: PopupAnchor,
     pub gravity: PopupGravity,
     pub constraint_adjustment: PopupConstraintAdjustment,
@@ -266,13 +290,14 @@ pub fn popup(table: Table) -> mlua::Result<PopupSettings> {
     let height = popup_dimension(table.get("height")?, "height")?;
     let size = PixelSize::try_px(width, height)
         .ok_or_else(|| mlua::Error::runtime("popup size must be nonzero"))?;
-    let mut visible = match table.get::<Value>("visible")? {
+    let visible = match table.get::<Value>("visible")? {
         Value::Nil => true,
         Value::Boolean(visible) => visible,
         _ => {
             return Err(mlua::Error::runtime("popup visible must be a boolean"));
         }
     };
+    let mut anchor_id = None;
     let anchor = match table.get::<Value>("anchor")? {
         Value::Nil => None,
         Value::String(id) => {
@@ -282,21 +307,8 @@ pub fn popup(table: Table) -> mlua::Result<PopupSettings> {
                     "popup anchor id must be a nonempty string without NUL",
                 ));
             }
-            match crate::widgets::measure::latest(&id) {
-                Some(bounds) if bounds.width > 0.0 && bounds.height > 0.0 => {
-                    let size = PixelSize::try_px(
-                        bounds.width.round() as u32,
-                        bounds.height.round() as u32,
-                    )
-                    .ok_or_else(|| mlua::Error::runtime("popup anchor size must be nonzero"))?;
-                    Some((bounds.x.round() as i32, bounds.y.round() as i32, size))
-                }
-                // Not measured yet: hide until the first layout rebuild resolves it.
-                _ => {
-                    visible = false;
-                    None
-                }
-            }
+            anchor_id = Some(id);
+            None
         }
         Value::Table(anchor) => {
             keys(&anchor, &["x", "y", "width", "height"])?;
@@ -348,6 +360,7 @@ pub fn popup(table: Table) -> mlua::Result<PopupSettings> {
         size,
         position,
         anchor,
+        anchor_id,
         anchor_edge,
         gravity,
         constraint_adjustment,
@@ -727,27 +740,24 @@ mod tests {
             PopupConstraintAdjustment::FlipX | PopupConstraintAdjustment::SlideY
         );
 
-        crate::widgets::measure::record_for_test(
-            "button",
-            iced::Rectangle::new(iced::Point::new(12.2, 30.8), iced::Size::new(40.4, 30.4)),
-        );
         let anchored: Table = lua
             .load("{parent='bar',width=200,height=120,anchor='button'}")
             .eval()
             .unwrap();
         let anchored = popup(anchored).unwrap();
         assert!(anchored.visible);
-        assert_eq!(
-            anchored.anchor.map(|(x, y, size)| (x, y, size.to_set())),
-            Some((12, 31, (40, 30)))
-        );
+        assert_eq!(anchored.anchor_id.as_deref(), Some("button"));
+        assert_eq!(anchored.anchor, None);
 
+        // An unmeasured widget id stays visible here; `prepare_layers`
+        // resolves it against the parent surface and hides it if still absent.
         let pending: Table = lua
             .load("{parent='bar',width=200,height=120,anchor='missing'}")
             .eval()
             .unwrap();
         let pending = popup(pending).unwrap();
-        assert!(!pending.visible);
+        assert!(pending.visible);
+        assert_eq!(pending.anchor_id.as_deref(), Some("missing"));
         assert_eq!(pending.anchor, None);
 
         for source in [
@@ -886,6 +896,43 @@ mod tests {
             surfaces
                 .iter()
                 .all(|surface| surface.get::<String>("kind").unwrap() == "layer")
+        );
+    }
+
+    #[test]
+    fn a_hidden_top_level_popup_does_not_shift_the_parent_id() {
+        let lua = Lua::new();
+        crate::lua::load(&lua).unwrap();
+        let root: Table = lua
+            .load(
+                r#"
+                {
+                    iced.popup(iced.text("hidden"), {
+                        parent = "bar", width = 10, height = 10, visible = false,
+                    }),
+                    iced.layer(iced.row({
+                        iced.popup(iced.text("menu"), { width = 10, height = 10 }),
+                    }), {}),
+                }
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        let root = hoist_popups(&lua, root).unwrap();
+        let surfaces = nodes(root).unwrap();
+        assert_eq!(surfaces.len(), 2);
+        let popup = surfaces
+            .iter()
+            .find(|surface| surface.get::<String>("kind").unwrap() == "popup")
+            .unwrap();
+        assert_eq!(
+            popup
+                .get::<Table>("settings")
+                .unwrap()
+                .get::<String>("parent")
+                .unwrap(),
+            "#1"
         );
     }
 

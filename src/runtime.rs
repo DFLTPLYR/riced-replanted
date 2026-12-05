@@ -13,7 +13,7 @@ use iced_exwlshell::{
     ExWlSettings,
     actions::{ExWlShellCustomAction, ExWlShellCustomActionWithId, IcedXdgWindowSettings},
     redraw::Scope,
-    reexport::KeyboardInteractivity,
+    reexport::{KeyboardInteractivity, PixelSize},
     settings::StartMode,
     shell::{ShellInfo, ShellType},
 };
@@ -376,6 +376,9 @@ pub struct App {
     layers: Vec<Layer>,
     toplevels: Vec<update::Window>,
     popups: Vec<Popup>,
+    // Raw popup content produced inside components, keyed by popup id, with
+    // the declaring surface id.
+    component_popups: RefCell<HashMap<String, (String, Table)>>,
     surfaces_dirty: Cell<bool>,
     // Set when a window closes; the next render measures a throwaway pixel so
     // iced releases the image memory that window decoded.
@@ -668,6 +671,7 @@ pub fn load_with_plugins(
         layers: Vec::new(),
         toplevels: Vec::new(),
         popups: Vec::new(),
+        component_popups: RefCell::new(HashMap::new()),
         surfaces_dirty: Cell::new(false),
         images_stale: Cell::new(false),
         pending: Vec::new(),
@@ -1613,12 +1617,15 @@ impl App {
             .get::<mlua::AnyUserData>("__animation")?
             .borrow::<widgets::animation::Control>()?
             .clone();
-        let mut windows_of = self.windows_of.borrow_mut();
-        let owners = windows_of.entry(module.clone()).or_default();
-        if !owners.contains(&window) {
-            owners.push(window);
+        // Discovery expands components with a throwaway window; only real
+        // surfaces should be remembered for module reloads.
+        if self.windows.borrow().contains(&window) {
+            let mut windows_of = self.windows_of.borrow_mut();
+            let owners = windows_of.entry(module.clone()).or_default();
+            if !owners.contains(&window) {
+                owners.push(window);
+            }
         }
-        drop(windows_of);
         path.push(id.clone());
         let owner: Function = self.animations()?.get("owner")?;
         let previous: Value = owner.call(format!("component:{id}"))?;
@@ -1673,13 +1680,73 @@ impl App {
 }
 
 impl App {
+    /// Stores popup content returned by a component. Popups without an id get
+    /// a stable component-derived id so the popup surface can cache its content.
+    fn store_component_popups(
+        &self,
+        parent: &str,
+        popups: &[Table],
+    ) -> mlua::Result<HashSet<String>> {
+        let mut produced = HashSet::new();
+        let mut cache = self.component_popups.borrow_mut();
+        for (index, popup) in popups.iter().enumerate() {
+            let settings: Table = popup.get("settings")?;
+            let id = match settings.get::<Option<String>>("id")? {
+                Some(id) => id,
+                None => {
+                    let id = format!("component:{parent}:{index}");
+                    settings.set("id", id.clone())?;
+                    id
+                }
+            };
+            if let Some(content) = popup.get::<Option<Table>>("content")? {
+                cache.insert(id.clone(), (parent.to_owned(), content));
+            }
+            produced.insert(id);
+        }
+        cache.retain(|id, (owner, _)| owner != parent || produced.contains(id));
+        Ok(produced)
+    }
+
     fn prepare_layers(&mut self) -> mlua::Result<()> {
-        let node = self.view_node(window::Id::unique())?;
+        let discovery = window::Id::unique();
+        let node = self.view_node(discovery)?;
+        let mut surfaces = layers::nodes(node)?;
+        self.component_popups.borrow_mut().clear();
+        // Component modules are expanded only for their surface. Pull out any
+        // popups they returned so they become root surfaces too.
+        let mut index = 0;
+        while index < surfaces.len() {
+            let kind = surfaces[index].get::<Option<String>>("kind")?;
+            if matches!(kind.as_deref(), Some("layer" | "window")) {
+                let settings: Table = surfaces[index].get("settings")?;
+                let surface_id = layers::id(&settings, index)?;
+                if let Some(Value::Table(content)) =
+                    surfaces[index].get::<Option<Value>>("content")?
+                {
+                    // Reset discovery animation records for each surface so the
+                    // same component id on two surfaces is not a duplicate.
+                    self.animations()?
+                        .get::<Function>("begin")?
+                        .call::<()>((format!("{discovery:?}"), false))?;
+                    let mut path = Vec::new();
+                    let mut component_ids = HashSet::new();
+                    let expanded =
+                        self.expand(content, discovery, &mut path, &mut component_ids)?;
+                    let (cleaned, extracted) =
+                        layers::extract_from(&self.lua, expanded, &surface_id)?;
+                    surfaces[index].set("content", cleaned)?;
+                    self.store_component_popups(&surface_id, &extracted)?;
+                    surfaces.extend(extracted);
+                }
+            }
+            index += 1;
+        }
         let mut layers = Vec::new();
         let mut toplevels = Vec::new();
         let mut popups = Vec::new();
         let mut ids = HashSet::new();
-        for (index, node) in layers::nodes(node)?.into_iter().enumerate() {
+        for (index, node) in surfaces.into_iter().enumerate() {
             let settings = node.get("settings")?;
             let id = layers::id(&settings, index)?;
             if !ids.insert(id.clone()) {
@@ -1711,6 +1778,7 @@ impl App {
                     size: popup.size,
                     position: popup.position,
                     anchor: popup.anchor,
+                    anchor_id: popup.anchor_id,
                     anchor_edge: popup.anchor_edge,
                     gravity: popup.gravity,
                     constraint_adjustment: popup.constraint_adjustment,
@@ -1741,6 +1809,10 @@ impl App {
                 .find(|layer| layer.id == popup.parent)
                 .map(|layer| layer.window);
         }
+        // Keep anchors alive through the layout that measures them. The
+        // windows are assigned during reconciliation, so anchors resolve
+        // there, not against these fresh ids.
+        crate::widgets::measure::pin(popups.iter().filter_map(|popup| popup.anchor_id.clone()));
         self.layers = layers;
         self.toplevels = toplevels;
         self.popups = popups;
@@ -1835,6 +1907,32 @@ impl App {
             .iter()
             .map(|layer| (layer.id.clone(), layer.window))
             .collect::<HashMap<_, _>>();
+        for popup in &mut self.popups {
+            popup.parent_window = parents.get(&popup.parent).copied();
+        }
+        // The layer windows are final now, so anchors can use the parent
+        // surface's bounds instead of whichever layer drew that id last.
+        self.popups.retain_mut(|popup| {
+            let Some(id) = &popup.anchor_id else {
+                return true;
+            };
+            let Some(parent) = popup.parent_window else {
+                return false;
+            };
+            let Some(bounds) = crate::widgets::measure::anchor(parent, id) else {
+                return false;
+            };
+            if bounds.width <= 0.0 || bounds.height <= 0.0 {
+                return false;
+            }
+            let Some(size) =
+                PixelSize::try_px(bounds.width.round() as u32, bounds.height.round() as u32)
+            else {
+                return false;
+            };
+            popup.anchor = Some((bounds.x.round() as i32, bounds.y.round() as i32, size));
+            true
+        });
         self.pending.extend(update::reconcile_popups(
             &previous_popups,
             &mut self.popups,
@@ -1967,7 +2065,16 @@ impl App {
             && (!self.layers.is_empty() || !self.toplevels.is_empty() || !self.popups.is_empty())
         {
             let nodes = layers::nodes(node)?;
-            if nodes.len() != self.layers.len() + self.toplevels.len() + self.popups.len() {
+            let component_count = {
+                let cached = self.component_popups.borrow();
+                self.popups
+                    .iter()
+                    .filter(|popup| cached.contains_key(&popup.id))
+                    .count()
+            };
+            if nodes.len()
+                != self.layers.len() + self.toplevels.len() + self.popups.len() - component_count
+            {
                 self.surfaces_dirty.set(true);
             }
             let mut by_id = HashMap::new();
@@ -1991,7 +2098,9 @@ impl App {
                             if popup.parent == current.parent
                                 && popup.size == current.size
                                 && popup.position == current.position
-                                && popup.anchor == current.anchor
+                                && popup.anchor_id == current.anchor_id
+                                && (popup.anchor_id.is_some()
+                                    || popup.anchor == current.anchor)
                                 && popup.anchor_edge == current.anchor_edge
                                 && popup.gravity == current.gravity
                                 && popup.constraint_adjustment == current.constraint_adjustment => {
@@ -2035,20 +2144,60 @@ impl App {
                     events_transparent,
                 ));
             };
-            let Some(surface_node) = by_id.remove(surface) else {
-                self.surfaces_dirty.set(true);
-                return Ok(widgets::with_input_regions(
-                    iced::widget::Space::new().into(),
-                    id,
-                    events_transparent,
-                ));
+            let content = match by_id.remove(surface) {
+                Some(surface_node) => surface_node.get("content")?,
+                None => match self.component_popups.borrow().get(surface) {
+                    Some((_, content)) => content.clone(),
+                    None => {
+                        self.surfaces_dirty.set(true);
+                        return Ok(widgets::with_input_regions(
+                            iced::widget::Space::new().into(),
+                            id,
+                            events_transparent,
+                        ));
+                    }
+                },
             };
-            node = surface_node.get("content")?;
+            node = content;
         }
         node = self.animations()?.get::<Function>("select")?.call(node)?;
         let mut path = Vec::new();
         let mut ids = HashSet::new();
-        let node = self.expand(node, id, &mut path, &mut ids)?;
+        let mut node = self.expand(node, id, &mut path, &mut ids)?;
+        let declaring = self.layers.iter().any(|layer| layer.window == id)
+            || self.toplevels.iter().any(|toplevel| toplevel.window == id);
+        if declaring
+            && let Some(surface) = self
+                .layers
+                .iter()
+                .find(|layer| layer.window == id)
+                .map(|layer| layer.id.as_str())
+                .or_else(|| {
+                    self.toplevels
+                        .iter()
+                        .find(|toplevel| toplevel.window == id)
+                        .map(|toplevel| toplevel.id.as_str())
+                })
+        {
+            let current = {
+                let cached = self.component_popups.borrow();
+                self.popups
+                    .iter()
+                    .filter(|popup| {
+                        cached
+                            .get(&popup.id)
+                            .is_some_and(|(owner, _)| owner == surface)
+                    })
+                    .map(|popup| popup.id.clone())
+                    .collect::<HashSet<_>>()
+            };
+            let (cleaned, extracted) = layers::extract_from(&self.lua, node, surface)?;
+            let produced = self.store_component_popups(surface, &extracted)?;
+            if produced != current {
+                self.surfaces_dirty.set(true);
+            }
+            node = cleaned;
+        }
         let element = widgets::element(
             node,
             &Ctx::new(self.generation)
@@ -4401,7 +4550,10 @@ mod tests {
         "#;
         let mut app = load(source, Path::new("shell.lua")).unwrap();
         app.prepare_layers().unwrap();
-        assert!(app.popups.is_empty());
+        // Discovery keeps the popup but cannot resolve its anchor before the
+        // parent surface has drawn it.
+        assert_eq!(app.popups.len(), 1);
+        assert!(app.popups[0].anchor.is_none());
         let window = app.layers[0].window;
         let mut tree = iced::advanced::widget::Tree::empty();
         animation_frame(&mut app, window, &mut tree, std::time::Instant::now());
@@ -4829,6 +4981,50 @@ return m",
 
     fn seen(app: &App, name: &str) -> String {
         app.lua.globals().get::<String>(name).unwrap()
+    }
+
+    #[test]
+    fn component_popups_become_surfaces_and_render() {
+        let shell = r#"
+            local app = {}
+            function app:update() end
+            function app:view()
+                return iced.layer(
+                    iced.component('menu', 'menu'),
+                    { id = 'bar', size = { width = 200, height = 50 } }
+                )
+            end
+            return riced.daemon(app, 'test', app.update, app.view):run()
+        "#;
+        let menu = r#"
+            local m = {}
+            function m:view()
+                return iced.row({
+                    iced.button(iced.text('open'), { id = 'menu_button' }),
+                    iced.popup(iced.text('menu'), {
+                        width = 100, height = 80, anchor = 'menu_button',
+                    }),
+                })
+            end
+            return m
+        "#;
+        let profile = Profile::new(&[("shell.lua", shell), ("menu.lua", menu)]);
+        let mut app = load(shell, &profile.shell()).unwrap();
+        app.prepare_layers().unwrap();
+        assert_eq!(app.popups.len(), 1);
+        assert!(app.popups[0].id.starts_with("component:bar:"));
+        assert!(app.popups[0].anchor.is_none());
+
+        let layer = app.layers[0].window;
+        let mut tree = iced::advanced::widget::Tree::empty();
+        animation_frame(&mut app, layer, &mut tree, std::time::Instant::now());
+        app.reconcile_layers().unwrap();
+        assert_eq!(app.popups.len(), 1);
+        assert!(app.popups[0].anchor.is_some());
+
+        let popup = app.popups[0].window;
+        app.view(layer).unwrap();
+        app.view(popup).unwrap();
     }
 
     #[test]

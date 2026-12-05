@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
 };
 
 use iced::advanced::layout;
@@ -30,6 +30,8 @@ thread_local! {
     static CURRENT_WINDOW: Cell<Option<window::Id>> = const { Cell::new(None) };
     static CHANGED: Cell<bool> = const { Cell::new(false) };
     static NEXT_SEQ: Cell<u64> = const { Cell::new(0) };
+    /// Anchor ids of live popups; these must survive LRU eviction.
+    static PINNED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 fn next_seq() -> u64 {
@@ -51,6 +53,23 @@ pub(crate) fn with_window<T>(window: Option<window::Id>, build: impl FnOnce() ->
 pub(crate) fn forget_window(window: window::Id) {
     BOUNDS.with_borrow_mut(|bounds| bounds.retain(|(owner, _), _| *owner != Some(window)));
     LATEST.with_borrow_mut(|bounds| bounds.retain(|_, (owner, _)| *owner != Some(window)));
+}
+
+/// Replaces the set of ids that popup anchors need; they are never evicted.
+pub(crate) fn pin(ids: impl IntoIterator<Item = String>) {
+    PINNED.with_borrow_mut(|pinned| {
+        pinned.clear();
+        pinned.extend(ids);
+    });
+}
+
+/// Last bounds for an id on a specific surface, used by popup anchors.
+pub(crate) fn anchor(window: window::Id, id: &str) -> Option<Rectangle> {
+    BOUNDS.with_borrow(|bounds| {
+        bounds
+            .get(&(Some(window), id.to_owned()))
+            .map(|bound| bound.bounds)
+    })
 }
 
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
@@ -94,15 +113,18 @@ fn record(id: &str, window: Option<window::Id>, bounds: Rectangle) {
         let changed = stored
             .get(&key)
             .is_none_or(|measured| measured.bounds != bounds);
-        if stored.len() >= LIMIT
-            && !stored.contains_key(&key)
-            && let Some(oldest) = stored
+        if stored.len() >= LIMIT && !stored.contains_key(&key) {
+            // Evict the least recently drawn unpinned bound.
+            let oldest = stored
                 .iter()
+                .filter(|((_, existing), _)| {
+                    !PINNED.with_borrow(|pinned| pinned.contains(existing))
+                })
                 .min_by_key(|(_, measured)| measured.seq)
-                .map(|(key, _)| key.clone())
-        {
-            // Evict the least recently drawn bound instead of a random one.
-            stored.remove(&oldest);
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                stored.remove(&oldest);
+            }
         }
         stored.insert(
             key,
@@ -116,14 +138,15 @@ fn record(id: &str, window: Option<window::Id>, bounds: Rectangle) {
     // The id-keyed map only serves cross-surface anchoring, which cares about
     // bounds; refresh its order so active anchors are not evicted first.
     LATEST.with_borrow_mut(|stored| {
-        if stored.len() >= LIMIT
-            && !stored.contains_key(id)
-            && let Some(oldest) = stored
+        if stored.len() >= LIMIT && !stored.contains_key(id) {
+            let oldest = stored
                 .iter()
+                .filter(|(existing, _)| !PINNED.with_borrow(|pinned| pinned.contains(*existing)))
                 .min_by_key(|(_, (_, measured))| measured.seq)
-                .map(|(key, _)| key.clone())
-        {
-            stored.remove(&oldest);
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                stored.remove(&oldest);
+            }
         }
         stored.insert(
             id.to_owned(),
@@ -352,6 +375,19 @@ mod tests {
         // A recently drawn bound survives the next eviction.
         record_for_test(&kept, rect);
         assert_eq!(with_window(None, || bounds(&kept)), Some(rect));
+    }
+
+    #[test]
+    fn pinned_anchor_survives_eviction() {
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(1.0, 1.0));
+        let pinned = format!("pinned-{}", std::process::id());
+        pin([pinned.clone()]);
+        record_for_test(&pinned, rect);
+        for index in 0..LIMIT + 8 {
+            record_for_test(&format!("pin-fill-{index}"), rect);
+        }
+        assert_eq!(with_window(None, || bounds(&pinned)), Some(rect));
+        pin([]);
     }
 
     #[test]
