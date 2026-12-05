@@ -3,6 +3,7 @@ use std::{
     env,
     io::{self, BufReader, Write},
     os::unix::net::UnixStream,
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -337,6 +338,16 @@ fn read_calls(
     std::process::exit(0);
 }
 
+/// Holds one call slot and frees it on drop, including on a handler panic or a
+/// failed thread spawn.
+struct ActiveCall(Arc<AtomicUsize>);
+
+impl Drop for ActiveCall {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn dispatch_call(
     methods: Arc<HashMap<String, Handler>>,
     id: u64,
@@ -361,16 +372,21 @@ fn dispatch_call(
         }
         return Ok(());
     }
-    let running = Arc::clone(&active);
+    let running = ActiveCall(Arc::clone(&active));
     let spawned = thread::Builder::new()
         .name("riced-extension-call".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let result = match methods.get(&method) {
-                Some(handler) => handler(&Value::Array(args)),
-                None => Err(format!("unknown method: {method}")),
+            let result =
+                std::panic::catch_unwind(AssertUnwindSafe(|| match methods.get(&method) {
+                    Some(handler) => handler(&Value::Array(args)),
+                    None => Err(format!("unknown method: {method}")),
+                }));
+            drop(running);
+            let result = match result {
+                Ok(result) => result,
+                Err(_) => Err("extension handler panicked".into()),
             };
-            running.fetch_sub(1, Ordering::AcqRel);
             let reply = match result {
                 Ok(result) => ToHost::Result {
                     id,
@@ -392,9 +408,6 @@ fn dispatch_call(
                 Err(error) => log::error!(target: "extension.encode", "{error}"),
             }
         });
-    if spawned.is_err() {
-        active.fetch_sub(1, Ordering::AcqRel);
-    }
     spawned.map(|_| ())
 }
 
@@ -539,5 +552,64 @@ mod tests {
         };
         assert_eq!(reply_id(rx.recv().unwrap()), 2);
         assert_eq!(reply_id(rx.recv().unwrap()), 1);
+    }
+
+    #[test]
+    fn panicking_handler_answers_releases_the_slot_and_a_later_call_runs() {
+        let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE);
+        let active = Arc::new(AtomicUsize::new(0));
+        let methods: HashMap<String, Handler> = HashMap::from([
+            (
+                "panic".to_owned(),
+                Box::new(|_: &Value| -> Result<Value, String> { panic!("boom") }) as Handler,
+            ),
+            (
+                "ok".to_owned(),
+                Box::new(|_: &Value| Ok(Value::Null)) as Handler,
+            ),
+        ]);
+        let methods = Arc::new(methods);
+        let result =
+            |line: Vec<u8>| serde_json::from_slice::<ToHost>(&line[..line.len() - 1]).unwrap();
+        dispatch_call(
+            Arc::clone(&methods),
+            7,
+            "panic".to_owned(),
+            Vec::new(),
+            tx.clone(),
+            Arc::clone(&active),
+        )
+        .unwrap();
+        let ToHost::Result {
+            id,
+            ok,
+            result: value,
+            error,
+        } = result(rx.recv().unwrap())
+        else {
+            panic!("expected a result");
+        };
+        assert_eq!(id, 7);
+        assert!(!ok);
+        assert!(value.is_null());
+        assert_eq!(error.as_deref(), Some("extension handler panicked"));
+        assert_eq!(active.load(Ordering::Acquire), 0);
+
+        dispatch_call(
+            Arc::clone(&methods),
+            8,
+            "ok".to_owned(),
+            Vec::new(),
+            tx,
+            Arc::clone(&active),
+        )
+        .unwrap();
+        let ToHost::Result { id, ok, error, .. } = result(rx.recv().unwrap()) else {
+            panic!("expected a result");
+        };
+        assert_eq!(id, 8);
+        assert!(ok);
+        assert!(error.is_none());
+        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 }
