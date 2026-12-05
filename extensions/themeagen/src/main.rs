@@ -11,7 +11,7 @@ use std::{
     process::Command,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use material_colors::{color::Argb, dynamic_color::Variant, scheme::Scheme, theme::ThemeBuilder};
@@ -38,6 +38,10 @@ const CORE: &[&str] = &[
     "hover",
     "onhover",
 ];
+
+/// Bound config, template, and state reads before they hit memory.
+const READ_CAP: u64 = 4 * 1024 * 1024;
+const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
 const TERMINAL_NAMES: &[&str] = &[
     "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
@@ -727,8 +731,7 @@ fn apply_templates(
     mode: &str,
     image: &str,
 ) -> Result<ApplyResult, String> {
-    let source = fs::read_to_string(config)
-        .map_err(|error| format!("cannot read {}: {error}", config.display()))?;
+    let source = read_text(config, READ_CAP)?;
     let parsed: TemplatesConfig = toml::from_str(&source)
         .map_err(|error| format!("cannot parse {}: {error}", config.display()))?;
     if parsed.templates.is_empty() {
@@ -745,19 +748,18 @@ fn apply_templates(
             return Err(format!("{name}: output_path is empty"));
         }
         let input = dir.join(&entry.input_path);
-        let source = fs::read_to_string(&input)
-            .map_err(|error| format!("{name}: cannot read {}: {error}", input.display()))?;
+        let source = read_text(&input, READ_CAP).map_err(|error| format!("{name}: {error}"))?;
         let text = render(&source, &variables).map_err(|error| format!("{name}: {error}"))?;
         let pre = entry
             .pre_hook
             .as_deref()
-            .map(|hook| render(hook, &variables))
+            .map(|hook| render_hook(hook, &variables))
             .transpose()
             .map_err(|error| format!("{name}: pre_hook: {error}"))?;
         let post = entry
             .post_hook
             .as_deref()
-            .map(|hook| render(hook, &variables))
+            .map(|hook| render_hook(hook, &variables))
             .transpose()
             .map_err(|error| format!("{name}: post_hook: {error}"))?;
         let output = expand_home(&entry.output_path);
@@ -913,13 +915,54 @@ fn render(text: &str, variables: &HashMap<String, String>) -> Result<String, Str
     Ok(output)
 }
 
+/// The shell parses a rendered hook, so quote the values the user controls.
+fn render_hook(text: &str, variables: &HashMap<String, String>) -> Result<String, String> {
+    let mut quoted = variables.clone();
+    if let Some(image) = quoted.get("image") {
+        let image = shell_quote(image);
+        quoted.insert("image".to_owned(), image);
+    }
+    render(text, &quoted)
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+fn read_text(path: &Path, cap: u64) -> Result<String, String> {
+    let metadata =
+        fs::metadata(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if metadata.len() > cap {
+        return Err(format!(
+            "cannot read {}: {} bytes exceeds the {cap}-byte limit",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+}
+
 fn run_hook(command: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    run_hook_with_timeout(command, HOOK_TIMEOUT)
+}
+
+fn run_hook_with_timeout(command: &str, timeout: Duration) -> bool {
+    let mut child = match Command::new("sh").arg("-c").arg(command).spawn() {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 fn config_path() -> Result<PathBuf, String> {
@@ -968,13 +1011,12 @@ fn load_state() -> Result<Option<Persisted>, String> {
 }
 
 fn load_from(path: &Path) -> Result<Option<Persisted>, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    match fs::metadata(path) {
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(format!("cannot read {}: {error}", path.display()));
-        }
-    };
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    }
+    let text = read_text(path, READ_CAP)?;
     let mut persisted: Persisted = serde_json::from_str(&text)
         .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
     persisted.mode = mode(&persisted.mode)?;
@@ -1211,6 +1253,41 @@ pre_hook = "false"
         assert_eq!(result.applied, 0);
         assert_eq!(result.errors.len(), 1);
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn hooks_shell_quote_user_controlled_variables() {
+        let image = "wall;paper$(touch pwned)'quote\"\nnext";
+        let variables = variables(&colors(), "dark", image).unwrap();
+        let hook = render_hook("printf '%s' {{ image }}", &variables).unwrap();
+        let output = Command::new("sh").arg("-c").arg(&hook).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, image.as_bytes());
+
+        // Normal template output stays raw.
+        assert_eq!(render("{{ image }}", &variables).unwrap(), image);
+        assert_eq!(shell_quote("a'b"), r"'a'\''b'");
+    }
+
+    #[test]
+    fn hooks_are_killed_after_the_timeout() {
+        assert!(run_hook_with_timeout("true", Duration::from_secs(5)));
+        let start = Instant::now();
+        assert!(!run_hook_with_timeout(
+            "sleep 30",
+            Duration::from_millis(100)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn oversized_reads_are_rejected_before_loading() {
+        let dir = TempDir::new("oversized");
+        let path = dir.0.join("state.json");
+        fs::write(&path, "12345").unwrap();
+        assert_eq!(read_text(&path, 5).unwrap(), "12345");
+        let error = read_text(&path, 4).unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
     }
 
     #[test]
