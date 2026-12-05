@@ -307,6 +307,11 @@ fn thumbnail_root() -> Option<PathBuf> {
         .map(|root| root.join("riced/icons"))
 }
 
+/// Preview and wallpaper sizes are generated before returning. Handing the
+/// UI a full-size source there would upload the original as a texture, which
+/// dwarfs the downscaled copy (a 4K wallpaper is ~33 MB of RGBA).
+const ASYNC_MAX_PIXELS: u32 = 256;
+
 /// Downscales a raster icon to `pixels` and caches it by source path, size,
 /// and stat. Returns None for vector icons and decode or write failures.
 fn thumbnail_path(source: &Path, pixels: u32, cache: &Path) -> Option<PathBuf> {
@@ -529,7 +534,7 @@ fn install_with_paths(
                     cache
                         .as_deref()
                         .and_then(|cache| match &worker {
-                            Some(worker) => {
+                            Some(worker) if pixels <= ASYNC_MAX_PIXELS => {
                                 let target = thumbnail_target(&path, pixels, cache)?;
                                 if target.is_file() {
                                     return Some(target);
@@ -539,7 +544,7 @@ fn install_with_paths(
                                 let _ = worker.request(&path, pixels, target);
                                 None
                             }
-                            None => thumbnail_path(&path, pixels, cache),
+                            _ => thumbnail_path(&path, pixels, cache),
                         })
                         .unwrap_or(path)
                 } else {
@@ -606,6 +611,10 @@ mod tests {
         }
 
         fn lua(&self) -> Lua {
+            self.lua_with(false)
+        }
+
+        fn lua_with(&self, background: bool) -> Lua {
             let lua = Lua::new();
             lua.globals()
                 .set("iced", lua.create_table().unwrap())
@@ -615,7 +624,7 @@ mod tests {
                 vec![self.0.join("user"), self.0.join("system")],
                 vec![self.0.join("pixmaps")],
                 Some(self.0.join("cache")),
-                false,
+                background,
             )
             .unwrap();
             lua.globals().set("root", self.0.to_str().unwrap()).unwrap();
@@ -760,6 +769,29 @@ mod tests {
             1,
             "one source produces one cached thumbnail"
         );
+    }
+
+    #[test]
+    fn large_thumbnails_are_built_before_returning() {
+        let icons = Icons::new();
+        icons.png("wallpaper.png", 640, 480);
+        let lua = icons.lua_with(true);
+        lua.load(
+            r#"
+            local path = iced.icon_path(root .. '/wallpaper.png', {size = 512, thumbnail = true})
+            assert(path:match('/cache/'), path)
+            assert(path ~= root .. '/wallpaper.png')
+        "#,
+        )
+        .exec()
+        .unwrap();
+        let target = std::fs::read_dir(icons.0.join("cache"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(image::image_dimensions(target).unwrap(), (512, 384));
     }
 
     #[test]

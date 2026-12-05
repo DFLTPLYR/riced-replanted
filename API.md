@@ -123,10 +123,11 @@ end
 - `thumbnail`: when true, raster icons are decoded and downscaled to `size *
   scale` pixels (capped at 4096) and cached under `$XDG_CACHE_HOME/riced/icons`
   (default `~/.cache/riced/icons`). SVG icons and decode failures return the
-  original path. The first lookup may return the original path while a
-  background worker builds the copy; the shell redraws when it is ready.
-  Repeated lookups reuse the cached file until the source changes; the cache
-  keeps at most 256 files and removes the oldest.
+  original path. The first lookup of an icon may return the original path
+  while a background worker builds the copy; the shell redraws when it is
+  ready. Larger previews are built before the lookup returns. Repeated
+  lookups reuse the cached file until the source changes; the cache keeps at
+  most 256 files and removes the oldest.
 
 Theme lookup searches `~/.icons`, `$XDG_DATA_HOME/icons` (default
 `~/.local/share/icons`), and each `$XDG_DATA_DIRS/icons` (default
