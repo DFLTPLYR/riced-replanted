@@ -1886,6 +1886,10 @@ impl App {
     }
 
     fn forget_window(&self, id: window::Id) -> mlua::Result<()> {
+        // Layers and popups are forgotten the same way as native windows.
+        // Without this, decoded images stay in iced's cache until an unrelated
+        // image load happens.
+        self.images_stale.set(true);
         self.animations()?
             .get::<Function>("forget")?
             .call::<()>(format!("{id:?}"))?;
@@ -4666,6 +4670,39 @@ mod tests {
 
         let _ = App::render(&app, window);
         assert!(!app.borrow().images_stale.get());
+    }
+
+    #[test]
+    fn removing_a_layer_requests_an_image_cache_trim() {
+        let source = r#"
+            open = true
+            return riced.daemon({}, 'test', function() end, function()
+                local bar = iced.layer(iced.text('bar'), {
+                    id = 'bar', size = { width = 100, height = 20 },
+                })
+                if not open then return bar end
+                return {
+                    bar,
+                    iced.layer(iced.text('settings'), {
+                        id = 'settings', size = { width = 100, height = 20 },
+                    }),
+                }
+            end):run()
+        "#;
+        let mut app = load(source, Path::new("shell.lua")).unwrap();
+        app.prepare_layers().unwrap();
+        let settings = app
+            .layers
+            .iter()
+            .find(|layer| layer.id == "settings")
+            .unwrap()
+            .window;
+        app.view(settings).unwrap();
+        app.images_stale.set(false);
+        app.lua.globals().set("open", false).unwrap();
+        app.reconcile_layers().unwrap();
+        assert!(app.layers.iter().all(|layer| layer.id != "settings"));
+        assert!(app.images_stale.get());
     }
 
     #[test]
