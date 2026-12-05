@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    env,
     ffi::OsString,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
@@ -43,6 +42,8 @@ const POLL_MAX: usize = 64;
 const MAX_CONNECTIONS: usize = 64;
 const SCAN_EVERY: Duration = Duration::from_secs(1);
 const FINGERPRINT_EVERY: Duration = Duration::from_secs(1);
+/// The status file carries uptime, so it must be refreshed while idle.
+const STATUS_EVERY: Duration = Duration::from_secs(1);
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(32);
 
@@ -99,6 +100,7 @@ pub struct Plugins {
     socket: Option<PathBuf>,
     socket_id: Option<(u64, u64)>,
     started: Instant,
+    last_status: Instant,
     _lock: Option<fs::File>,
     incoming: Receiver<Incoming>,
     latest: Latest,
@@ -112,6 +114,10 @@ impl Plugins {
     /// Opens the extension socket and supervises executable entries in the profile's
     /// `extensions/` directory. `shell` is the profile's `shell.lua` path.
     pub fn start(shell: &Path) -> io::Result<Self> {
+        Self::start_at(shell, crate::ipc::runtime_dir()?)
+    }
+
+    fn start_at(shell: &Path, runtime: PathBuf) -> io::Result<Self> {
         let profile_dir = shell.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "shell path has no parent")
         })?;
@@ -120,11 +126,7 @@ impl Plugins {
             .filter(|name| !name.is_empty())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid profile name"))?
             .to_os_string();
-        let runtime = env::var_os("XDG_RUNTIME_DIR")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
-        let socket = PathBuf::from(runtime)
-            .join("riced")
-            .join(format!("{}.sock", crate::ipc::profile_id(profile_dir)?));
+        let socket = runtime.join(format!("{}.sock", crate::ipc::profile_id(profile_dir)?));
         let (incoming, stop, lock, latest) = listen(&socket)?;
         let socket_id = fs::metadata(&socket)
             .ok()
@@ -135,10 +137,11 @@ impl Plugins {
             profile,
             profile_dir.to_path_buf(),
         ));
-        Ok(Self {
+        let plugins = Self {
             socket: Some(socket),
             socket_id,
             started: Instant::now(),
+            last_status: Instant::now(),
             _lock: Some(lock),
             incoming,
             latest,
@@ -146,7 +149,10 @@ impl Plugins {
             handles: HashMap::new(),
             supervisor,
             stop,
-        })
+        };
+        // A profile with no extensions still needs a status record.
+        plugins.write_status();
+        Ok(plugins)
     }
 
     pub fn take_command(&self) -> Option<crate::ipc::Command> {
@@ -196,10 +202,7 @@ impl Plugins {
     }
 
     fn status_path(&self) -> Option<PathBuf> {
-        Some(crate::ipc::runtime_dir().ok()?.join(format!(
-            "{}.status",
-            self.socket.as_ref()?.file_stem()?.to_str()?
-        )))
+        Some(self.socket.as_ref()?.with_extension("status"))
     }
 
     /// A registry with no socket or supervisor, used when plugins are not enabled (tests).
@@ -210,6 +213,7 @@ impl Plugins {
             socket: None,
             socket_id: None,
             started: Instant::now(),
+            last_status: Instant::now(),
             _lock: None,
             incoming: rx,
             latest: Arc::new(Mutex::new(HashMap::new())),
@@ -242,6 +246,7 @@ impl Plugins {
             socket: None,
             socket_id: None,
             started: Instant::now(),
+            last_status: Instant::now(),
             _lock: None,
             incoming,
             latest: Arc::new(Mutex::new(HashMap::new())),
@@ -281,6 +286,10 @@ impl Plugins {
     pub fn poll(&mut self, lua: &Lua) -> mlua::Result<(bool, Vec<Update>)> {
         if let Some(supervisor) = &mut self.supervisor {
             supervisor.poll();
+        }
+        if self.last_status.elapsed() >= STATUS_EVERY {
+            self.last_status = Instant::now();
+            self.write_status();
         }
         let mut changed = false;
         let mut events = Vec::new();
@@ -784,6 +793,12 @@ fn listen(socket: &Path) -> io::Result<(Receiver<Incoming>, Arc<AtomicBool>, fs:
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
+        // A previous run's PID and uptime must not survive this one.
+        match fs::remove_file(parent.join(format!("{profile}.status"))) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
     let listener = UnixListener::bind(socket)?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
@@ -1249,6 +1264,31 @@ pub(crate) fn audit_ready() -> (std::rc::Rc<std::cell::RefCell<Plugins>>, impl F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_writes_status_without_extensions() {
+        let root = std::env::temp_dir().join(format!(
+            "riced-plugins-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile = root.join("profile");
+        let runtime = root.join("riced");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("shell.lua"), "return 1").unwrap();
+        let plugins = Plugins::start_at(&profile.join("shell.lua"), runtime.clone()).unwrap();
+        let profile_id = crate::ipc::profile_id(&profile).unwrap();
+        let status = fs::read_to_string(runtime.join(format!("{profile_id}.status"))).unwrap();
+        let document: Json = serde_json::from_str(&status).unwrap();
+        assert_eq!(document["pid"], Json::from(std::process::id()));
+        assert!(document["uptime_s"].as_u64().unwrap() < 5);
+        assert_eq!(document["extensions"], Json::Object(Default::default()));
+        drop(plugins);
+        let _ = fs::remove_dir_all(root);
+    }
 
     fn setup() -> (SyncSender<Incoming>, Plugins, Lua) {
         let (tx, rx) = mpsc::sync_channel(16);
@@ -2248,6 +2288,7 @@ mod tests {
             socket: Some(socket.clone()),
             socket_id: Some((metadata.dev(), metadata.ino())),
             started: Instant::now(),
+            last_status: Instant::now(),
             _lock: Some(lock),
             incoming,
             latest,
